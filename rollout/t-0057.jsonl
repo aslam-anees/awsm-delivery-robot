@@ -1,0 +1,2 @@
+{"component":"mission","kind":"motion_decision","payload":{"decision":"refresh","inputs":{"age_ms":140,"confidence":0.93,"max_age_ms":100,"min_confidence":0.8}},"robot_id":"awsm-03","t_ms":2442000,"task_id":"t-0057","version":"1.0.0"}
+{"component":"mission","kind":"motion_decision","payload":{"decision":"continue","inputs":{"age_ms":20,"confidence":0.93,"max_age_ms":100,"min_confidence":0.8}},"robot_id":"awsm-03","t_ms":2442033,"task_id":"t-0057","version":"1.0.0"}

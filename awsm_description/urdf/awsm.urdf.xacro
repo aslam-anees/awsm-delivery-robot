@@ -1,0 +1,43 @@
+<robot name="awsm">
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0"
+               iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+    <visual>
+      <geometry><box size="0.50 0.40 0.20"/></geometry>
+    </visual>
+    <collision>
+      <geometry><box size="0.50 0.40 0.20"/></geometry>
+    </collision>
+  </link>
+  <link name="left_wheel_link">
+    <inertial>
+      <mass value="0.1"/>
+      <inertia ixx="0.001" ixy="0" ixz="0"
+               iyy="0.001" iyz="0" izz="0.001"/>
+    </inertial>
+    <visual><geometry><cylinder radius="0.08" length="0.04"/></geometry></visual>
+    <collision><geometry><cylinder radius="0.08" length="0.04"/></geometry></collision>
+  </link>
+  <joint name="left_wheel_joint" type="continuous">
+    <parent link="base_link"/><child link="left_wheel_link"/>
+    <origin xyz="0 0.22 0" rpy="0 0 0"/><axis xyz="0 1 0"/>
+  </joint>
+  <link name="arm_link">
+    <inertial>
+      <mass value="0.5"/>
+      <inertia ixx="0.002" ixy="0" ixz="0"
+               iyy="0.002" iyz="0" izz="0.002"/>
+    </inertial>
+    <visual><geometry><cylinder radius="0.04" length="0.30"/></geometry></visual>
+    <collision><geometry><cylinder radius="0.04" length="0.30"/></geometry></collision>
+  </link>
+  <joint name="shoulder_joint" type="revolute">
+    <parent link="base_link"/><child link="arm_link"/>
+    <origin xyz="0.15 0 0.22" rpy="0 0 0"/><axis xyz="0 1 0"/>
+    <limit lower="-1.2" upper="1.2" effort="20" velocity="1.0"/>
+  </joint>
+</robot>

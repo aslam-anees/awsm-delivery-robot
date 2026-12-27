@@ -1,0 +1,749 @@
+{
+ "1-1": {
+  "caption": "Example 1-1. Supervise one motion step and assume every part can fail",
+  "code": "# awsm/mission.py\ndef control_cycle(get_frame, plan, allows, execute, verify, clock: SimClock, *,\n                  max_retries: int = 2, max_age_ms: int = 100,\n                  backoff_ms: int = 50) -> tuple[bool, str]:\n    \"\"\"One supervised motion: fresh evidence in, verified effect out.\"\"\"\n    for attempt in range(max_retries + 1):\n        frame = get_frame()\n        if frame is None:\n            return False, \"no_observation\"\n        age_ms = clock.now_ms() - frame.captured_ms\n        if age_ms < 0 or age_ms > max_age_ms:\n            return False, \"stale_or_invalid_timestamp\"\n        try:\n            proposal = plan(frame)\n        except TimeoutError:\n            clock.advance(backoff_ms * (attempt + 1))   # bounded backoff\n            continue                                    # re-observe, re-plan\n        if not allows(proposal, frame):\n            return False, \"validator_rejected\"\n        execute(proposal, expires_ms=frame.captured_ms + max_age_ms)\n        if verify(proposal):\n            return True, \"verified\"\n        return False, \"effect_not_verified\"             # never retry blindly\n    return False, \"retries_exhausted\"\n\n\n# examples/example_1_1.py\nfrom awsm.cadence import Frame\nfrom awsm.clock import SimClock\nfrom awsm.mission import control_cycle\n\nclock = SimClock(start_ms=10_000)\n\n\ndef scenario(frame_age_ms, planner_timeouts):\n    calls = {\"plan\": 0}\n\n    def get_frame():\n        return Frame(sequence=1, captured_ms=clock.now_ms() - frame_age_ms)\n\n    def plan(frame):\n        calls[\"plan\"] += 1\n        if calls[\"plan\"] <= planner_timeouts:\n            raise TimeoutError\n        return {\"speed_mps\": 0.3, \"duration_ms\": 100}\n\n    return control_cycle(get_frame, plan,\n                         allows=lambda p, f: p[\"speed_mps\"] <= 0.5,\n                         execute=lambda p, expires_ms: None,\n                         verify=lambda p: True, clock=clock)\n\n\nprint(\"fresh frame, planner answers:\", scenario(40, 0))\nprint(\"frame is 140 ms old:         \", scenario(140, 0))\nprint(\"planner times out twice:     \", scenario(40, 2))\nprint(\"planner never answers:       \", scenario(40, 9))",
+  "output": "$ python examples/example_1_1.py\nfresh frame, planner answers: (True, 'verified')\nframe is 140 ms old:          (False, 'stale_or_invalid_timestamp')\nplanner times out twice:      (True, 'verified')\nplanner never answers:        (False, 'retries_exhausted')",
+  "files": [
+   "awsm/mission.py",
+   "examples/example_1_1.py"
+  ]
+ },
+ "1-2": {
+  "caption": "Example 1-2. Keep observation, inference, and verification separate",
+  "code": "# awsm/evidence.py\n@dataclass(frozen=True)\nclass Evidence:\n    observed: dict   # what a sensor reported, with its age\n    inferred: dict   # what a model estimated from that observation\n    verified: dict   # what a measurement confirmed after the robot acted\n\n\ndef next_step(item: Evidence, max_age_ms: int = 100,\n              max_grasp_error_mm: float = 5.0) -> str:\n    if item.observed[\"age_ms\"] > max_age_ms:\n        return \"capture_new_frame\"\n    if item.inferred[\"grasp_error_mm\"] > max_grasp_error_mm:\n        return \"relocalize_mug\"\n    if not item.verified.get(\"contact\", False):\n        return \"approach_slowly\"\n    if item.verified.get(\"placement_confirmed\", False):\n        return \"report_complete\"\n    return \"continue_with_local_check\"\n\n\n# examples/example_1_2.py\nfrom awsm.evidence import Evidence, next_step\n\nevents = [\n    Evidence({\"age_ms\": 42}, {\"grasp_error_mm\": 3.2}, {\"contact\": False}),\n    Evidence({\"age_ms\": 141}, {\"grasp_error_mm\": 2.0}, {\"contact\": True}),\n    Evidence({\"age_ms\": 38}, {\"grasp_error_mm\": 1.1},\n             {\"contact\": True, \"placement_confirmed\": True}),\n]\nfor event in events:\n    print(next_step(event))",
+  "output": "$ python examples/example_1_2.py\napproach_slowly\ncapture_new_frame\nreport_complete",
+  "files": [
+   "awsm/evidence.py",
+   "examples/example_1_2.py"
+  ]
+ },
+ "2-1": {
+  "caption": "Example 2-1. Check a scoped, expiring delivery permit",
+  "code": "# awsm/autonomy.py\n@dataclass(frozen=True)\nclass Permit:\n    task_id: str\n    operation: str              # for example \"deliver\" or \"read_label\"\n    resources: frozenset[str]   # the bays or cabinets this permit covers\n    expires_at_ms: int\n    issuer: str\n\n\ndef check_permit(permit: Permit | None, *, task_id: str, operation: str,\n                 resource: str, now_ms: int) -> tuple[bool, str]:\n    if permit is None:\n        return False, \"no_permit\"\n    if permit.task_id != task_id:\n        return False, \"wrong_task\"\n    if operation != permit.operation:\n        return False, \"operation_not_granted\"\n    if resource not in permit.resources:\n        return False, \"resource_not_granted\"\n    if now_ms >= permit.expires_at_ms:\n        return False, \"expired\"\n    return True, \"authorized_for_local_checks\"\n\n\n# examples/example_2_1.py\nfrom awsm.autonomy import Permit, check_permit\n\npermit = Permit(task_id=\"t-0042\", operation=\"deliver\",\n                resources=frozenset({\"N2\"}), expires_at_ms=600_000,\n                issuer=\"fleet-server\")\nrequests = [\n    (\"deliver\", \"N2\", 120_000),\n    (\"deliver\", \"N4\", 120_000),\n    (\"open_door\", \"N2\", 120_000),\n    (\"deliver\", \"N2\", 600_000),\n]\nfor operation, bay, now_ms in requests:\n    ok, reason = check_permit(permit, task_id=\"t-0042\", operation=operation,\n                              resource=bay, now_ms=now_ms)\n    print(f\"{operation:9s} {bay} at {now_ms:>7} ms -> {reason}\")",
+  "output": "$ python examples/example_2_1.py\ndeliver   N2 at  120000 ms -> authorized_for_local_checks\ndeliver   N4 at  120000 ms -> resource_not_granted\nopen_door N2 at  120000 ms -> operation_not_granted\ndeliver   N2 at  600000 ms -> expired",
+  "files": [
+   "awsm/autonomy.py",
+   "examples/example_2_1.py"
+  ]
+ },
+ "3-1": {
+  "caption": "Example 3-1. Run the model on a schedule, or sooner when the evidence changes",
+  "code": "@dataclass\nclass InferenceCadence:\n    stride: int = 3                 # full inference on every Nth frame\n    motion_threshold_px: float = 8.0\n    confidence_floor: float = 0.55\n    max_state_age_ms: int = 100     # three frames at 30 fps\n    last_infer_ms: int | None = None\n    last_confidence: float | None = None\n    last_phase: str | None = None\n\n    def decide(self, frame_index: int, t_ms: int, motion_px: float,\n               phase: str, dropped: bool = False) -> tuple[bool, str]:\n        if dropped:\n            return False, \"dropped_frame\"\n        if self.last_infer_ms is None:\n            return True, \"first_frame\"\n        if motion_px >= self.motion_threshold_px:\n            return True, \"scene_changed\"\n        if phase != self.last_phase:\n            return True, \"phase_changed\"\n        if (self.last_confidence is not None\n                and self.last_confidence < self.confidence_floor):\n            return True, \"low_confidence\"\n        if frame_index % self.stride == 0:\n            return True, \"cadence\"\n        if t_ms - self.last_infer_ms >= self.max_state_age_ms:\n            return True, \"state_too_old\"    # e.g. the cadence frame was dropped\n        return False, \"track\"\n\n    def record(self, t_ms: int, confidence: float, phase: str) -> None:\n        if not 0.0 <= confidence <= 1.0:\n            raise ValueError(\"confidence must be between zero and one\")\n        self.last_infer_ms = t_ms\n        self.last_confidence = confidence\n        self.last_phase = phase",
+  "output": null,
+  "files": [
+   "awsm/cadence.py"
+  ]
+ },
+ "3-2": {
+  "caption": "Example 3-2. Replay a camera stream through the cadence",
+  "code": "from awsm.cadence import InferenceCadence\n\ncadence = InferenceCadence()\n# (motion_px, phase, dropped, confidence the model would report)\nstream = [(1.0, \"travel\", False, 0.91), (1.2, \"travel\", False, 0.90),\n          (0.8, \"travel\", False, 0.90), (1.1, \"travel\", False, 0.88),\n          (11.5, \"travel\", False, 0.51), (1.0, \"travel\", False, 0.86),\n          (0.9, \"travel\", False, 0.88), (1.0, \"travel\", False, 0.88),\n          (1.0, \"dock\", False, 0.93), (0.7, \"dock\", True, 0.94),\n          (0.6, \"dock\", False, 0.94), (0.5, \"dock\", False, 0.95)]\nruns = 0\nfor i, (motion, phase, dropped, confidence) in enumerate(stream):\n    t_ms = round(i * 1000 / 30)\n    run, reason = cadence.decide(i, t_ms, motion, phase, dropped)\n    if run:\n        runs += 1\n        cadence.record(t_ms, confidence, phase)\n    print(f\"frame {i:2d} t={t_ms:3d} ms  {'INFER' if run else 'track'}  {reason}\")\nprint(f\"{runs} inferences for {len(stream)} frames\")",
+  "output": "$ python examples/example_3_2.py\nframe  0 t=  0 ms  INFER  first_frame\nframe  1 t= 33 ms  track  track\nframe  2 t= 67 ms  track  track\nframe  3 t=100 ms  INFER  cadence\nframe  4 t=133 ms  INFER  scene_changed\nframe  5 t=167 ms  INFER  low_confidence\nframe  6 t=200 ms  INFER  cadence\nframe  7 t=233 ms  track  track\nframe  8 t=267 ms  INFER  phase_changed\nframe  9 t=300 ms  track  dropped_frame\nframe 10 t=333 ms  track  track\nframe 11 t=367 ms  INFER  state_too_old\n7 inferences for 12 frames",
+  "files": [
+   "examples/example_3_2.py"
+  ]
+ },
+ "3-3": {
+  "caption": "Example 3-3. Reject action chunks after their expiry",
+  "code": "# awsm/cadence.py\n@dataclass(frozen=True)\nclass ActionChunk:\n    robot_id: str\n    state_version: int\n    expires_ms: int\n    steps: tuple[tuple[float, int], ...]   # (speed_mps, duration_ms)\n\n\ndef accept_chunk(chunk: ActionChunk, *, robot_id: str, state_version: int,\n                 now_ms: int, max_speed_mps: float, max_step_ms: int) -> str:\n    if chunk.robot_id != robot_id:\n        return \"reject_wrong_robot\"\n    if now_ms >= chunk.expires_ms:\n        return \"discard_expired\"\n    if chunk.state_version != state_version:\n        return \"request_replan\"\n    for speed_mps, duration_ms in chunk.steps:\n        if abs(speed_mps) > max_speed_mps or not 0 < duration_ms <= max_step_ms:\n            return \"stop_and_report\"\n    return \"execute_with_checks\"\n\n\n# examples/example_3_3.py\nfrom awsm.cadence import ActionChunk, accept_chunk\n\nnow_ms, version = 5_000, 17\nchunks = {\n    \"valid\":        ActionChunk(\"awsm-03\", 17, 5_300, ((0.4, 100), (0.4, 100))),\n    \"late\":         ActionChunk(\"awsm-03\", 17, 4_990, ((0.4, 100),)),\n    \"stale state\":  ActionChunk(\"awsm-03\", 16, 5_300, ((0.4, 100),)),\n    \"too fast\":     ActionChunk(\"awsm-03\", 17, 5_300, ((0.4, 100), (1.6, 100))),\n    \"other robot\":  ActionChunk(\"awsm-05\", 17, 5_300, ((0.4, 100),)),\n}\nfor name, chunk in chunks.items():\n    verdict = accept_chunk(chunk, robot_id=\"awsm-03\", state_version=version,\n                           now_ms=now_ms, max_speed_mps=1.0, max_step_ms=150)\n    print(f\"{name:12s} -> {verdict}\")",
+  "output": "$ python examples/example_3_3.py\nvalid        -> execute_with_checks\nlate         -> discard_expired\nstale state  -> request_replan\ntoo fast     -> stop_and_report\nother robot  -> reject_wrong_robot",
+  "files": [
+   "awsm/cadence.py",
+   "examples/example_3_3.py"
+  ]
+ },
+ "3-4": {
+  "caption": "Example 3-4. Keep the newest pending camera frame",
+  "code": "# awsm/cadence.py\n@dataclass(frozen=True)\nclass Frame:\n    sequence: int\n    captured_ms: int\n    payload: object = None\n\n\nclass LatestFrameSlot:\n    \"\"\"Holds at most one pending frame; a newer frame replaces an older one.\"\"\"\n\n    def __init__(self) -> None:\n        self._lock = Lock()\n        self._frame: Frame | None = None\n        self.replaced = 0\n\n    def publish(self, frame: Frame) -> None:\n        with self._lock:\n            if self._frame is None or frame.sequence > self._frame.sequence:\n                if self._frame is not None:\n                    self.replaced += 1\n                self._frame = frame\n\n    def take_after(self, last_sequence: int, now_ms: int,\n                   max_age_ms: int) -> tuple[Frame | None, str]:\n        with self._lock:\n            frame = self._frame\n        if frame is None:\n            return None, \"no_frame\"\n        if frame.sequence <= last_sequence:\n            return None, \"already_seen\"\n        if now_ms - frame.captured_ms > max_age_ms:\n            return None, \"stale\"\n        return frame, \"ready\"\n\n\n# examples/example_3_4.py\nfrom awsm.cadence import Frame, LatestFrameSlot\n\nslot = LatestFrameSlot()\nfor seq in range(1, 6):                 # camera keeps publishing at 30 fps\n    slot.publish(Frame(seq, captured_ms=seq * 33))\nprint(\"replaced while the model was busy:\", slot.replaced)\nprint(slot.take_after(last_sequence=0, now_ms=180, max_age_ms=100))\nprint(slot.take_after(last_sequence=5, now_ms=190, max_age_ms=100))\nprint(slot.take_after(last_sequence=0, now_ms=400, max_age_ms=100))",
+  "output": "$ python examples/example_3_4.py\nreplaced while the model was busy: 4\n(Frame(sequence=5, captured_ms=165, payload=None), 'ready')\n(None, 'already_seen')\n(None, 'stale')",
+  "files": [
+   "awsm/cadence.py",
+   "examples/example_3_4.py"
+  ]
+ },
+ "3-5": {
+  "caption": "Example 3-5. Sweep cadence against transient-event misses",
+  "code": "import numpy as np\n\nrng = np.random.default_rng(7)\nphase = rng.random(10_000)             # where in the stride a transient lands\nstrides = np.array([1, 2, 3, 4, 6])    # run the model on every Nth frame\nframe_ms = 1000 / 30\nevent_ms = 80                          # how long the transient stays visible\nmodel_ms = 42\n\nwait_ms = phase[:, None] * strides * frame_ms\ndetected = wait_ms <= event_ms\nmiss = 1.0 - detected.mean(axis=0)\nlatency = np.nanmean(np.where(detected, wait_ms, np.nan), axis=0) + model_ms\n\nprint(\"stride  calls/s  mean_latency_ms  miss_rate\")\nfor n, lat, m in zip(strides, latency, miss):\n    print(f\"{n:>6}  {30 / n:>7.1f}  {lat:>15.1f}  {m:>9.3f}\")",
+  "output": "$ python experiments/cadence_sweep.py\nstride  calls/s  mean_latency_ms  miss_rate\n     1     30.0             58.7      0.000\n     2     15.0             75.4      0.000\n     3     10.0             81.8      0.205\n     4      7.5             81.7      0.404\n     6      5.0             82.3      0.595",
+  "files": [
+   "experiments/cadence_sweep.py"
+  ]
+ },
+ "4-1": {
+  "caption": "Example 4-1. Evaluate awsm's operating-domain gate",
+  "code": "# awsm/odd.py\n@dataclass(frozen=True)\nclass OperatingDomain:\n    corridors: frozenset[str] = frozenset({\"C1\", \"C2\"})\n    bays: frozenset[str] = frozenset({\"N1\", \"N2\", \"N3\", \"N4\"})\n    excluded: frozenset[str] = frozenset({\"freight_elevator\", \"forklift_lane\"})\n    required: frozenset[str] = frozenset(\n        {\"mapped_route\", \"lighting_ok\", \"local_stop_ready\"})\n    max_payload_kg: float = 8.0\n\n\ndef evaluate_domain(domain: OperatingDomain, route: list[str], bay: str,\n                    payload_kg: float, conditions: dict) -> tuple[bool, list[str]]:\n    reasons = []\n    for segment in route:\n        if segment in domain.excluded:\n            reasons.append(f\"excluded:{segment}\")\n        elif segment not in domain.corridors:\n            reasons.append(f\"unsurveyed:{segment}\")\n    if bay not in domain.bays:\n        reasons.append(f\"unknown_bay:{bay}\")\n    if payload_kg > domain.max_payload_kg:\n        reasons.append(\"payload_over_limit\")\n    reasons += sorted(f\"unmet:{name}\" for name in domain.required\n                      if not conditions.get(name, False))\n    return not reasons, reasons\n\n\n# examples/example_4_1.py\nfrom awsm.odd import OperatingDomain, evaluate_domain\n\ndomain = OperatingDomain()\nok = {\"mapped_route\": True, \"lighting_ok\": True, \"local_stop_ready\": True}\ntrips = [\n    (\"N2 via C1\", [\"C1\"], \"N2\", 3.2, ok),\n    (\"N3 via elevator\", [\"C2\", \"freight_elevator\"], \"N3\", 2.0, ok),\n    (\"N1 heavy, lights out\", [\"C1\"], \"N1\", 9.5, {**ok, \"lighting_ok\": False}),\n]\nfor name, route, bay, kg, conditions in trips:\n    inside, reasons = evaluate_domain(domain, route, bay, kg, conditions)\n    print(f\"{name:22s} {'go' if inside else 'hold'} {reasons}\")",
+  "output": "$ python examples/example_4_1.py\nN2 via C1              go []\nN3 via elevator        hold ['excluded:freight_elevator']\nN1 heavy, lights out   hold ['payload_over_limit', 'unmet:lighting_ok']",
+  "files": [
+   "awsm/odd.py",
+   "examples/example_4_1.py"
+  ]
+ },
+ "5-1": {
+  "caption": "Example 5-1. Choose a sensor from the decision",
+  "code": "# awsm/sensors.py\ndef eligible(signal: dict, *, max_age_ms: int = 100,\n             max_occlusion: float = 0.25) -> tuple[bool, str]:\n    if not signal[\"calibrated\"]:\n        return False, \"recalibrate\"\n    if signal[\"age_ms\"] > max_age_ms:\n        return False, \"refresh\"\n    if signal[\"occlusion\"] >= max_occlusion:\n        return False, \"change_view\"\n    return True, \"eligible\"\n\n\n# examples/example_5_1.py\nfrom awsm.sensors import eligible\n\nsignals = [\n    {\"name\": \"front_rgb\", \"age_ms\": 42, \"calibrated\": True, \"occlusion\": 0.10},\n    {\"name\": \"front_depth\", \"age_ms\": 140, \"calibrated\": True, \"occlusion\": 0.0},\n    {\"name\": \"wrist_cam\", \"age_ms\": 30, \"calibrated\": True, \"occlusion\": 0.40},\n    {\"name\": \"spare_cam\", \"age_ms\": 20, \"calibrated\": False, \"occlusion\": 0.0},\n]\nfor signal in signals:\n    ok, decision = eligible(signal)\n    print(f\"{signal['name']:12s} {decision}\")",
+  "output": "$ python examples/example_5_1.py\nfront_rgb    eligible\nfront_depth  refresh\nwrist_cam    change_view\nspare_cam    recalibrate",
+  "files": [
+   "awsm/sensors.py",
+   "examples/example_5_1.py"
+  ]
+ },
+ "5-2": {
+  "caption": "Example 5-2. Pair camera and force samples only within a time tolerance",
+  "code": "# awsm/sensors.py\ndef nearest_pair(camera: list[tuple[int, str]], force: list[tuple[int, str]],\n                 tolerance_ms: int) -> list[tuple[str, str, int]]:\n    \"\"\"Pair each camera frame with the closest force sample, if close enough.\"\"\"\n    pairs = []\n    for t_cam, seen in camera:\n        t_force, felt = min(force, key=lambda sample: abs(sample[0] - t_cam))\n        delta = abs(t_force - t_cam)\n        if delta <= tolerance_ms:\n            pairs.append((seen, felt, delta))\n    return pairs\n\n\n# examples/example_5_2.py\nfrom awsm.sensors import nearest_pair\n\nwrist_camera = [(1000, \"gripper closed\"), (1100, \"tote lifted\")]\nload_cell = [(1008, \"contact\"), (1240, \"load +2.4 kg\")]\nprint(nearest_pair(wrist_camera, load_cell, tolerance_ms=20))",
+  "output": "$ python examples/example_5_2.py\n[('gripper closed', 'contact', 8)]",
+  "files": [
+   "awsm/sensors.py",
+   "examples/example_5_2.py"
+  ]
+ },
+ "5-3": {
+  "caption": "Example 5-3. Approach only when the error bound fits inside the margin",
+  "code": "# awsm/sensors.py\ndef can_approach(error_m: float, sigma_m: float, margin_m: float,\n                 k: float = 2.0) -> tuple[bool, float]:\n    \"\"\"Approach only if the error plus k standard deviations fits the margin.\"\"\"\n    bound_m = round(abs(error_m) + k * sigma_m, 4)\n    return bound_m <= margin_m, bound_m\n\n\n# examples/example_5_3.py\nfrom awsm.sensors import can_approach\n\n# docking at a bay: estimated offset, its standard deviation, and the margin\nfor error_m, sigma_m, margin_m in [(0.004, 0.003, 0.020), (0.010, 0.008, 0.020)]:\n    ok, bound_m = can_approach(error_m, sigma_m, margin_m)\n    print(f\"bound {bound_m:.3f} m vs margin {margin_m:.3f} m ->\",\n          \"approach\" if ok else \"observe again\")",
+  "output": "$ python examples/example_5_3.py\nbound 0.010 m vs margin 0.020 m -> approach\nbound 0.026 m vs margin 0.020 m -> observe again",
+  "files": [
+   "awsm/sensors.py",
+   "examples/example_5_3.py"
+  ]
+ },
+ "5-4": {
+  "caption": "Example 5-4. Run a two-state Kalman filter on wheel odometry",
+  "code": "# awsm/sensors.py\n@dataclass\nclass Kalman1D:\n    \"\"\"Constant-velocity Kalman filter: state is (position, velocity).\"\"\"\n    dt: float = 0.1\n    q_pos: float = 0.002     # process noise added to position each step\n    q_vel: float = 0.03      # process noise added to velocity each step\n    r: float = 0.04          # measurement noise variance\n    x: float = 0.0\n    v: float = 0.0\n    p: tuple = (1.0, 0.0, 0.0, 1.0)   # covariance, row-major 2x2\n\n    def step(self, z: float) -> tuple[float, float]:\n        p00, p01, p10, p11 = self.p\n        dt = self.dt\n        # predict: x' = A x, P' = A P A^T + Q with A = [[1, dt], [0, 1]]\n        x = self.x + dt * self.v\n        v = self.v\n        p00, p01, p10, p11 = (\n            p00 + dt * (p10 + p01) + dt * dt * p11 + self.q_pos,\n            p01 + dt * p11,\n            p10 + dt * p11,\n            p11 + self.q_vel,\n        )\n        # update with a position measurement: H = [1, 0]\n        s = p00 + self.r\n        k0, k1 = p00 / s, p10 / s\n        innovation = z - x\n        self.x, self.v = x + k0 * innovation, v + k1 * innovation\n        p00, p01, p10, p11 = ((1 - k0) * p00, (1 - k0) * p01,\n                              p10 - k1 * p00, p11 - k1 * p01)\n        sym = (p01 + p10) / 2.0\n        self.p = (p00, sym, sym, p11)\n        return self.x, self.v\n\n\n# examples/example_5_4.py\nfrom awsm.sensors import Kalman1D\n\nkf = Kalman1D(dt=0.1)\nfor z in [0.12, 0.19, 0.17, 0.31, 0.36]:     # noisy position fixes, metres\n    position, velocity = kf.step(z)\n    print(f\"z={z:.2f}  position={position:.3f}  velocity={velocity:.3f}\")",
+  "output": "$ python examples/example_5_4.py\nz=0.12  position=0.115  velocity=0.011\nz=0.19  position=0.158  velocity=0.096\nz=0.17  position=0.169  velocity=0.101\nz=0.31  position=0.247  velocity=0.320\nz=0.36  position=0.320  velocity=0.438",
+  "files": [
+   "awsm/sensors.py",
+   "examples/example_5_4.py"
+  ]
+ },
+ "5-5": {
+  "caption": "Example 5-5. Blend gyro motion with accelerometer tilt",
+  "code": "# awsm/sensors.py\ndef complementary_tilt(samples: list[tuple[float, float]], alpha: float = 0.98,\n                       dt: float = 0.01, angle_rad: float = 0.0) -> list[float]:\n    \"\"\"Blend gyro rate integration with accelerometer tilt.\"\"\"\n    angles = []\n    for gyro_rad_s, accel_tilt_rad in samples:\n        angle_rad = (alpha * (angle_rad + gyro_rad_s * dt)\n                     + (1 - alpha) * accel_tilt_rad)\n        angles.append(angle_rad)\n    return angles\n\n\n# examples/example_5_5.py\nfrom awsm.sensors import complementary_tilt\n\nsamples = [(0.10, 0.02), (0.12, 0.03), (0.08, 0.04), (0.15, 0.06), (0.11, 0.05)]\nfor angle in complementary_tilt(samples, alpha=0.98, dt=0.01):\n    print(f\"tilt={angle:.4f} rad\")",
+  "output": "$ python examples/example_5_5.py\ntilt=0.0014 rad\ntilt=0.0031 rad\ntilt=0.0046 rad\ntilt=0.0072 rad\ntilt=0.0092 rad",
+  "files": [
+   "awsm/sensors.py",
+   "examples/example_5_5.py"
+  ]
+ },
+ "5-6": {
+  "caption": "Example 5-6. Parse a tote label with code before a model",
+  "code": "# awsm/labels.py\nLABEL = re.compile(r\"^BAY-(N[1-4])-TOTE-(\\d{4})$\")\n\n\n@dataclass(frozen=True)\nclass LabelContext:\n    approved_bays: frozenset[str]\n    task_tote: str | None = None\n\n\ndef parse_label(text: str, ctx: LabelContext) -> dict:\n    match = LABEL.fullmatch(text.strip().upper())\n    if match is None:\n        return {\"status\": \"unknown\", \"reason\": \"format_mismatch\"}\n    bay, tote = match.groups()\n    if bay not in ctx.approved_bays:\n        return {\"status\": \"reject\", \"reason\": \"bay_not_permitted\"}\n    if ctx.task_tote is not None and tote != ctx.task_tote:\n        return {\"status\": \"reject\", \"reason\": \"wrong_tote\"}\n    return {\"status\": \"accept\", \"bay\": bay, \"tote\": tote, \"source\": \"parser\"}\n\n\ndef route_label(text: str, ctx: LabelContext, reader) -> dict:\n    parsed = parse_label(text, ctx)\n    if parsed[\"status\"] != \"unknown\":\n        return parsed                  # the parser decided; no model call\n    guess = reader(text)               # e.g. an OCR or vision-language model\n    if guess is None:\n        return {\"status\": \"unknown\", \"reason\": \"reader_abstained\"}\n    checked = parse_label(guess, ctx)  # the model's answer must pass the same rules\n    if checked[\"status\"] == \"accept\":\n        return {**checked, \"source\": \"reader\"}\n    return checked\n\n\n# examples/example_5_6.py\nfrom awsm.labels import LabelContext, route_label\n\n\ndef reader(text):              # stand-in for an OCR or vision-language model\n    cleaned = text.upper().replace(\" \", \"-\")\n    return cleaned if cleaned.count(\"-\") == 3 else None\n\n\nctx = LabelContext(approved_bays=frozenset({\"N1\", \"N2\", \"N3\", \"N4\"}),\n                   task_tote=\"0042\")\nfor text in [\"BAY-N2-TOTE-0042\", \"bay n2-tote-0042\", \"BAY-N2\",\n             \"BAY-N2-TOTE-0043\", \"BAY-N7-TOTE-0042\"]:\n    print(f\"{text:18s} {route_label(text, ctx, reader)}\")",
+  "output": "$ python examples/example_5_6.py\nBAY-N2-TOTE-0042   {'status': 'accept', 'bay': 'N2', 'tote': '0042', 'source': 'parser'}\nbay n2-tote-0042   {'status': 'accept', 'bay': 'N2', 'tote': '0042', 'source': 'reader'}\nBAY-N2             {'status': 'unknown', 'reason': 'reader_abstained'}\nBAY-N2-TOTE-0043   {'status': 'reject', 'reason': 'wrong_tote'}\nBAY-N7-TOTE-0042   {'status': 'unknown', 'reason': 'format_mismatch'}",
+  "files": [
+   "awsm/labels.py",
+   "examples/example_5_6.py"
+  ]
+ },
+ "6-1": {
+  "caption": "Example 6-1. Summarize a BLE window",
+  "code": "# awsm/ble.py\ndef summarize_rssi(samples: list[float | None], low: float = -100.0,\n                   high: float = -20.0, min_count: int = 3) -> dict | None:\n    values = [s for s in samples if s is not None and low <= s <= high]\n    if len(values) < min_count:\n        return None\n    return {\"count\": len(values), \"median_dbm\": median(values),\n            \"spread_db\": max(values) - min(values)}\n\n\n# examples/example_6_1.py\nfrom awsm.ble import summarize_rssi\n\nfor window in ([-67, -66, -92, -68, -65], [-64, -66, -65, -63, -65]):\n    summary = summarize_rssi(window)\n    stable = summary is not None and summary[\"spread_db\"] <= 10\n    print(summary, \"stable\" if stable else \"unstable: do not infer a zone\")",
+  "output": "$ python examples/example_6_1.py\n{'count': 5, 'median_dbm': -67, 'spread_db': 27} unstable: do not infer a zone\n{'count': 5, 'median_dbm': -65, 'spread_db': 3} stable",
+  "files": [
+   "awsm/ble.py",
+   "examples/example_6_1.py"
+  ]
+ },
+ "6-2": {
+  "caption": "Example 6-2. Use hysteresis for a zone event",
+  "code": "# awsm/ble.py\ndef update_zone(previous: str, rssi_dbm: float, enter_at: float = -62.0,\n                exit_at: float = -72.0) -> str:\n    if previous == \"inside\" and rssi_dbm < exit_at:\n        return \"outside\"\n    if previous == \"outside\" and rssi_dbm >= enter_at:\n        return \"inside\"\n    return previous\n\n\n# examples/example_6_2.py\nfrom awsm.ble import update_zone\n\nstate = \"outside\"\nfor reading in (-64, -61, -68, -70, -74):\n    state = update_zone(state, reading)\n    print(reading, state)",
+  "output": "$ python examples/example_6_2.py\n-64 outside\n-61 inside\n-68 inside\n-70 inside\n-74 outside",
+  "files": [
+   "awsm/ble.py",
+   "examples/example_6_2.py"
+  ]
+ },
+ "6-3": {
+  "caption": "Example 6-3. Keep zone counts, not badge identities",
+  "code": "# awsm/ble.py\ndef aggregate_zone_events(events: list[tuple[str, str, str]]) -> dict:\n    \"\"\"Reduce (badge_id, zone, transition) events to counts; drop the IDs.\"\"\"\n    report: dict[str, int] = {}\n    for _badge_id, zone, transition in events:\n        key = f\"{zone}:{transition}\"\n        report[key] = report.get(key, 0) + 1\n    return dict(sorted(report.items()))\n\n\n# examples/example_6_3.py\nfrom awsm.ble import aggregate_zone_events\n\nevents = [(\"badge-17\", \"crossing\", \"enter\"), (\"badge-17\", \"crossing\", \"exit\"),\n          (\"badge-04\", \"crossing\", \"enter\"), (\"badge-22\", \"bench\", \"enter\"),\n          (\"badge-04\", \"crossing\", \"exit\")]\nprint(aggregate_zone_events(events))",
+  "output": "$ python examples/example_6_3.py\n{'bench:enter': 1, 'crossing:enter': 2, 'crossing:exit': 2}",
+  "files": [
+   "awsm/ble.py",
+   "examples/example_6_3.py"
+  ]
+ },
+ "6-4": {
+  "caption": "Example 6-4. Estimate crossing occupancy from short-lived tokens",
+  "code": "# awsm/ble.py\ndef window_token(badge_id: str, window_salt: str) -> str:\n    \"\"\"Group reports within a window. A predictable salt and a short hash\n    do not guarantee anonymity or prevent linkage.\"\"\"\n    return hashlib.sha256(f\"{window_salt}:{badge_id}\".encode()).hexdigest()[:8]\n\n\n@dataclass(frozen=True)\nclass ZoneReport:\n    receiver: str\n    token: str\n    state: str       # \"inside\", \"outside\", or \"unknown\"\n    age_s: float     # seconds since this receiver last heard the badge\n\n\ndef crossing_occupancy(reports: list[ZoneReport], stale_after_s: float) -> dict:\n    fresh = [r for r in reports if 0 <= r.age_s <= stale_after_s]\n    present = {r.token for r in fresh if r.state == \"inside\"}\n    partial = (not fresh or len(fresh) != len(reports) or\n               any(r.state not in {\"inside\", \"outside\"} for r in fresh))\n    return {\"badges_inside\": len(present),\n            \"confidence\": \"partial\" if partial else \"bounded\"}\n\n\ndef crossing_action(occupancy: dict) -> str:\n    if occupancy[\"badges_inside\"] > 0:\n        return \"yield_at_crossing\"\n    if occupancy[\"confidence\"] == \"partial\":\n        return \"creep_and_rely_on_scanner\"\n    return \"proceed_at_crossing_speed\"\n\n\n# examples/example_6_4.py\nfrom awsm.ble import (ZoneReport, crossing_action, crossing_occupancy,\n                      window_token)\n\nsalt = \"w-118\"                       # illustrative window identifier\nt17, t04 = window_token(\"badge-17\", salt), window_token(\"badge-04\", salt)\nreports = [\n    ZoneReport(\"rx-west\", t17, \"inside\", 0.8),\n    ZoneReport(\"rx-east\", t17, \"inside\", 1.9),   # same badge, second receiver\n    ZoneReport(\"rx-east\", t04, \"inside\", 7.0),   # stale: does not count\n]\noccupancy = crossing_occupancy(reports, stale_after_s=3.0)\nprint(occupancy, \"->\", crossing_action(occupancy))\n\nreports = [ZoneReport(\"rx-west\", t04, \"unknown\", 0.4)]\noccupancy = crossing_occupancy(reports, stale_after_s=3.0)\nprint(occupancy, \"->\", crossing_action(occupancy))",
+  "output": "$ python examples/example_6_4.py\n{'badges_inside': 1, 'confidence': 'partial'} -> yield_at_crossing\n{'badges_inside': 0, 'confidence': 'partial'} -> creep_and_rely_on_scanner",
+  "files": [
+   "awsm/ble.py",
+   "examples/example_6_4.py"
+  ]
+ },
+ "7-1": {
+  "caption": "Example 7-1. Transform a point with a versioned calibration",
+  "code": "# awsm/perception.py\n@dataclass(frozen=True)\nclass Calibration:\n    version: str                 # changes whenever the camera mount changes\n    matrix: tuple[float, ...]    # 2-D affine: (a, b, tx, c, d, ty)\n\n\ndef camera_to_base(point: tuple[float, float], cal: Calibration,\n                   mount_version: str) -> tuple[float, float] | None:\n    if cal.version != mount_version:\n        return None                          # never mix frames silently\n    x, y = point\n    a, b, tx, c, d, ty = cal.matrix\n    return (round(a * x + b * y + tx, 4), round(c * x + d * y + ty, 4))\n\n\n# examples/example_7_1.py\nfrom awsm.perception import Calibration, camera_to_base\n\ncal = Calibration(version=\"wrist-4\", matrix=(1.0, 0.0, 0.05, 0.0, 1.0, -0.02))\nprint(camera_to_base((0.40, 0.20), cal, mount_version=\"wrist-4\"))\nprint(camera_to_base((0.40, 0.20), cal, mount_version=\"wrist-5\"))",
+  "output": "$ python examples/example_7_1.py\n(0.45, 0.18)\nNone",
+  "files": [
+   "awsm/perception.py",
+   "examples/example_7_1.py"
+  ]
+ },
+ "7-2": {
+  "caption": "Example 7-2. Check a transformed point against the workspace bounds",
+  "code": "# awsm/perception.py\ndef within_workspace(point: tuple[float, ...],\n                     bounds: list[tuple[float, float]]) -> bool:\n    return all(low <= value <= high for value, (low, high) in zip(point, bounds))\n\n\n# examples/example_7_2.py\nfrom awsm.perception import within_workspace\n\ntray_reach = [(-0.5, 0.8), (-0.6, 0.6), (0.0, 1.2)]     # x, y, z in metres\nfor pose in [(0.3, 0.1, 0.5), (0.9, 0.1, 0.5)]:\n    verdict = \"eligible for planner\" if within_workspace(pose, tray_reach) \\\n        else \"outside reach; request another view\"\n    print(pose, verdict)",
+  "output": "$ python examples/example_7_2.py\n(0.3, 0.1, 0.5) eligible for planner\n(0.9, 0.1, 0.5) outside reach; request another view",
+  "files": [
+   "awsm/perception.py",
+   "examples/example_7_2.py"
+  ]
+ },
+ "7-3": {
+  "caption": "Example 7-3. Attach age to an object state",
+  "code": "# awsm/perception.py\ndef state_for_action(label: str, confidence: float, captured_ms: int,\n                     now_ms: int, *, min_confidence: float = 0.8,\n                     max_age_ms: int = 100) -> str:\n    age_ms = now_ms - captured_ms\n    if age_ms < 0:\n        return \"clock_error\"\n    if confidence < min_confidence:\n        return \"uncertain_label\"\n    if age_ms > max_age_ms:\n        return \"stale_geometry\"\n    return f\"candidate:{label}\"\n\n\n# examples/example_7_3.py\nfrom awsm.perception import state_for_action\n\nprint(state_for_action(\"tote\", 0.94, captured_ms=1000, now_ms=1080))\nprint(state_for_action(\"tote\", 0.94, captured_ms=1000, now_ms=1250))\nprint(state_for_action(\"tote\", 0.62, captured_ms=1350, now_ms=1400))",
+  "output": "$ python examples/example_7_3.py\ncandidate:tote\nstale_geometry\nuncertain_label",
+  "files": [
+   "awsm/perception.py",
+   "examples/example_7_3.py"
+  ]
+ },
+ "7-4": {
+  "caption": "Example 7-4. Update a one-dimensional pose estimate with a measurement",
+  "code": "# awsm/perception.py\ndef update_pose(position: float, variance: float, measurement: float,\n                sensor_variance: float, gate_m: float = 0.5):\n    if sensor_variance <= 0 or variance < 0:\n        return position, variance, \"invalid_uncertainty\"\n    if abs(measurement - position) > gate_m:\n        return position, variance, \"request_relocalization\"\n    gain = variance / (variance + sensor_variance)\n    estimate = position + gain * (measurement - position)\n    return round(estimate, 4), round((1 - gain) * variance, 4), \"updated\"\n\n\n# examples/example_7_4.py\nfrom awsm.perception import update_pose\n\nprint(update_pose(2.1, 0.16, measurement=2.0, sensor_variance=0.09))\nprint(update_pose(2.1, 0.16, measurement=2.9, sensor_variance=0.09))",
+  "output": "$ python examples/example_7_4.py\n(2.036, 0.0576, 'updated')\n(2.1, 0.16, 'request_relocalization')",
+  "files": [
+   "awsm/perception.py",
+   "examples/example_7_4.py"
+  ]
+ },
+ "7-5": {
+  "caption": "Example 7-5. Test for collapse with a held-out linear probe",
+  "code": "import numpy as np\n\nD, K, N = 16, 4, 64\nMIX = np.random.default_rng(3).normal(size=(2, D))\n\n\ndef batch(rng, n=N):\n    state = rng.normal(size=(n, 2))\n    signal = state @ MIX\n    return (state, signal + rng.normal(0, .5, signal.shape),\n            signal + rng.normal(0, .5, signal.shape))\n\n\ndef probe(W, rng):\n    def sample():\n        state, x, _ = batch(rng, 1024)\n        z = x @ W + rng.normal(0, 1e-3, (len(x), K))\n        return np.c_[z, np.ones(len(x))], state\n\n    fit, y_fit = sample()\n    coef = np.linalg.lstsq(fit, y_fit, rcond=None)[0]\n    test, y = sample()\n    return 1 - ((test @ coef - y)**2).sum() / ((y - y.mean(0))**2).sum()\n\n\ndef train(ema, penalty, steps=1200, lr=.05):\n    rng = np.random.default_rng(7)  # same weights and batches per run\n    W = rng.normal(0, .1, (D, K))\n    T, P = W.copy(), np.eye(K)\n    for _ in range(steps):\n        _, x, y = batch(rng)\n        z = x @ W\n        err = z @ P - y @ T\n        grad = 2 * err / err.size\n        std = np.sqrt(z.var(0) + 1e-12)\n        spread = 2 * (std - 1) * (z - z.mean(0)) / (N * K * std)\n        dW = x.T @ (grad @ P.T + penalty * spread)\n        if not ema:\n            dW -= y.T @ grad\n        P -= lr * z.T @ grad\n        W -= lr * dW\n        T = .99 * T + .01 * W if ema else W\n\n    _, x, y = batch(rng)\n    z = x @ W\n    mse = ((z @ P - y @ T)**2).mean()\n    s = np.linalg.svd(z - z.mean(0), compute_uv=False)\n    return mse, z.std(0).mean(), s[1], probe(W, rng)\n\n\nif __name__ == \"__main__\":\n    for label, ema, penalty in [(\"Shared\", False, 0),\n                                (\"EMA target\", True, 0),\n                                (\"Spread penalty\", False, 1)]:\n        loss, std, s2, r2 = train(ema, penalty)\n        print(f\"{label:14}  MSE {loss:.4f}  SD {std:.3f} \"\n              f\" s2 {s2:.3f}  test R2 {r2:.2f}\")",
+  "output": "$ python experiments/jepa_collapse.py\nShared          MSE 0.0000  SD 0.000  s2 0.000  test R2 -0.01\nEMA target      MSE 0.0249  SD 0.816  s2 8.948  test R2 0.98\nSpread penalty  MSE 0.0111  SD 1.014  s2 0.006  test R2 0.65",
+  "files": [
+   "experiments/jepa_collapse.py"
+  ]
+ },
+ "8-1": {
+  "caption": "Example 8-1. Abstain when confidence is weak, from one owned operating point",
+  "code": "# awsm/uncertainty.py\n@dataclass(frozen=True)\nclass OperatingPoint:\n    threshold: float      # chosen on held-out data from the deployment site\n    owner: str            # who may change it\n    version: str          # logged with every decision that used it\n\n\ndef break_even_threshold(review_cost: float, error_cost: float) -> float:\n    # Acting costs (1 - p) * error_cost; asking costs review_cost.\n    # Act only when p beats the break-even point. Assumes a calibrated p.\n    return 1.0 - review_cost / error_cost\n\n\ndef decide(score: float, point: OperatingPoint) -> str:\n    if 0.0 <= point.threshold < score <= 1.0:\n        return \"continue_within_validated_scope\"\n    return \"abstain_and_reobserve\"\n\n\n# examples/example_8_1.py\nfrom awsm.uncertainty import OperatingPoint, break_even_threshold, decide\n\n# A person checking a pick costs $1.50; delivering the wrong tote costs $30.\nthreshold = round(break_even_threshold(review_cost=1.50, error_cost=30.00), 3)\npoint = OperatingPoint(threshold=threshold, owner=\"perception release review\",\n                       version=\"op-2026-11\")\nfor score in (0.97, 0.93, 0.42):\n    print(score, decide(score, point))\nprint(\"threshold\", point.threshold, \"owned by\", point.owner, point.version)",
+  "output": "$ python examples/example_8_1.py\n0.97 continue_within_validated_scope\n0.93 abstain_and_reobserve\n0.42 abstain_and_reobserve\nthreshold 0.95 owned by perception release review op-2026-11",
+  "files": [
+   "awsm/uncertainty.py",
+   "examples/example_8_1.py"
+  ]
+ },
+ "8-2": {
+  "caption": "Example 8-2. Detect disagreement between models",
+  "code": "# awsm/uncertainty.py\ndef consensus(labels: tuple[str, ...]) -> tuple[str, str | None]:\n    distinct = set(labels)\n    if \"unknown\" in distinct:\n        return \"abstained\", None\n    if len(distinct) == 1:\n        return \"agree\", labels[0]\n    return \"disagree\", None\n\n\n# examples/example_8_2.py\nfrom awsm.uncertainty import consensus\n\nfor predictions in [(\"tote\", \"tote\"), (\"tote\", \"bin\"), (\"unknown\", \"tote\")]:\n    status, label = consensus(predictions)\n    print(predictions, status, f\"use {label}\" if label else \"pause and inspect\")",
+  "output": "$ python examples/example_8_2.py\n('tote', 'tote') agree use tote\n('tote', 'bin') disagree pause and inspect\n('unknown', 'tote') abstained pause and inspect",
+  "files": [
+   "awsm/uncertainty.py",
+   "examples/example_8_2.py"
+  ]
+ },
+ "8-3": {
+  "caption": "Example 8-3. Choose a threshold from a risk-coverage sweep",
+  "code": "# awsm/uncertainty.py\ndef risk_coverage(rows: list[tuple[float, bool]],\n                  threshold: float) -> tuple[float, float]:\n    \"\"\"rows: (confidence, was_correct). Returns (coverage, selective_risk).\"\"\"\n    answered = [ok for score, ok in rows if score >= threshold]\n    coverage = len(answered) / len(rows) if rows else 0.0\n    risk = (answered.count(False) / len(answered)) if answered else 0.0\n    return round(coverage, 3), round(risk, 3)\n\n\ndef choose_threshold(rows: list[tuple[float, bool]], max_risk: float,\n                     candidates: tuple[float, ...]) -> float | None:\n    \"\"\"Lowest threshold (most coverage) whose selective risk is acceptable.\"\"\"\n    for threshold in sorted(candidates):\n        coverage, risk = risk_coverage(rows, threshold)\n        if coverage > 0 and risk <= max_risk:\n            return threshold\n    return None\n\n\n# examples/example_8_3.py\nfrom awsm.uncertainty import choose_threshold, risk_coverage\n\n# (confidence, was the label read correctly?) from a held-out night shift\nvalidation = [(0.97, True), (0.95, True), (0.93, True), (0.91, False),\n              (0.88, True), (0.84, True), (0.79, False), (0.74, True),\n              (0.66, False), (0.52, False)]\nfor t in (0.5, 0.7, 0.8, 0.9):\n    coverage, risk = risk_coverage(validation, t)\n    print(f\"threshold {t:.1f}: coverage {coverage:.1f}, selective risk {risk:.3f}\")\nprint(\"lowest threshold with risk <= 0.20:\",\n      choose_threshold(validation, 0.20, (0.5, 0.7, 0.8, 0.9)))",
+  "output": "$ python examples/example_8_3.py\nthreshold 0.5: coverage 1.0, selective risk 0.400\nthreshold 0.7: coverage 0.8, selective risk 0.250\nthreshold 0.8: coverage 0.6, selective risk 0.167\nthreshold 0.9: coverage 0.4, selective risk 0.250\nlowest threshold with risk <= 0.20: 0.8",
+  "files": [
+   "awsm/uncertainty.py",
+   "examples/example_8_3.py"
+  ]
+ },
+ "9-1": {
+  "caption": "Example 9-1. Validate a demonstration episode",
+  "code": "# awsm/episodes.py\ndef validate_episode(episode: dict, max_duration_ms: int = 120_000) -> list[str]:\n    problems = [f\"missing:{name}\" for name in sorted(REQUIRED - episode.keys())]\n    start, end = episode.get(\"start_ms\"), episode.get(\"end_ms\")\n    if start is not None and end is not None:\n        if end <= start:\n            problems.append(\"non_positive_duration\")\n        elif end - start > max_duration_ms:\n            problems.append(\"suspiciously_long\")\n    if episode.get(\"outcome\") not in (None, \"placed\", \"failed\", \"aborted\"):\n        problems.append(\"unknown_outcome\")\n    return problems\n\n\n# examples/example_9_1.py\nfrom awsm.episodes import validate_episode\n\ngood = {\"task\": \"place tote\", \"operator\": \"op-3\", \"robot\": \"awsm-03\",\n        \"start_ms\": 1200, \"end_ms\": 4550, \"outcome\": \"placed\",\n        \"calibration\": \"wrist-4\"}\nbad = {\"task\": \"place tote\", \"robot\": \"awsm-03\", \"start_ms\": 4550,\n       \"end_ms\": 1200, \"outcome\": \"probably fine\"}\nprint(\"good:\", validate_episode(good) or \"valid\")\nprint(\"bad: \", validate_episode(bad))",
+  "output": "$ python examples/example_9_1.py\ngood: valid\nbad:  ['missing:calibration', 'missing:operator', 'non_positive_duration', 'unknown_outcome']",
+  "files": [
+   "awsm/episodes.py",
+   "examples/example_9_1.py"
+  ]
+ },
+ "10-1": {
+  "caption": "Example 10-1. Split by episode group",
+  "code": "# awsm/episodes.py\ndef group_split(episodes: list[dict], key: str,\n                held_out: set[str]) -> tuple[list[str], list[str]]:\n    \"\"\"Split by the source of change (a day, a site, a corridor), never by frame.\"\"\"\n    train, test = [], []\n    for ep in episodes:\n        (test if ep[key] in held_out else train).append(ep[\"id\"])\n    leaked = {ep[key] for ep in episodes if ep[\"id\"] in train} & held_out\n    assert not leaked, f\"group leaked into training: {leaked}\"\n    return train, test\n\n\n# examples/example_10_1.py\nfrom awsm.episodes import group_split\n\nepisodes = [{\"id\": \"ep-1\", \"night\": \"11-02\"}, {\"id\": \"ep-2\", \"night\": \"11-02\"},\n            {\"id\": \"ep-3\", \"night\": \"11-03\"}, {\"id\": \"ep-4\", \"night\": \"11-04\"},\n            {\"id\": \"ep-5\", \"night\": \"11-04\"}]\ntrain, test = group_split(episodes, key=\"night\", held_out={\"11-04\"})\nprint(\"train\", train)\nprint(\"test \", test)",
+  "output": "$ python examples/example_10_1.py\ntrain ['ep-1', 'ep-2', 'ep-3']\ntest  ['ep-4', 'ep-5']",
+  "files": [
+   "awsm/episodes.py",
+   "examples/example_10_1.py"
+  ]
+ },
+ "10-2": {
+  "caption": "Example 10-2. Keep label revisions traceable",
+  "code": "# awsm/episodes.py\n@dataclass(frozen=True)\nclass Label:\n    episode: str\n    version: int\n    value: str\n    reviewer: str\n    supersedes: int | None = None\n\n\ndef current_label(history: list[Label], episode: str) -> Label:\n    versions = [label for label in history if label.episode == episode]\n    return max(versions, key=lambda label: label.version)\n\n\n# examples/example_10_2.py\nfrom awsm.episodes import Label, current_label\n\nhistory = [Label(\"ep-9\", 1, \"grasp_failed\", reviewer=\"annotator-2\"),\n           Label(\"ep-9\", 2, \"grasp_succeeded\", reviewer=\"sam\", supersedes=1)]\nfor label in history:\n    print(label)\nprint(\"current:\", current_label(history, \"ep-9\").value)",
+  "output": "$ python examples/example_10_2.py\nLabel(episode='ep-9', version=1, value='grasp_failed', reviewer='annotator-2', supersedes=None)\nLabel(episode='ep-9', version=2, value='grasp_succeeded', reviewer='sam', supersedes=1)\ncurrent: grasp_succeeded",
+  "files": [
+   "awsm/episodes.py",
+   "examples/example_10_2.py"
+  ]
+ },
+ "11-1": {
+  "caption": "Example 11-1. Sweep floor friction and payload in simulation",
+  "code": "# awsm/sim.py\ndef slip_proxy(surface: str, payload_kg: float, max_payload_kg: float = 8.0) -> float:\n    \"\"\"Rank slip risk from 0 to 1. This is a proxy for comparison.\"\"\"\n    load = min(payload_kg / max_payload_kg, 1.0)\n    return round(max(0.0, min(1.0, 1.0 - FRICTION[surface] + 0.2 * load)), 2)\n\n\ndef speed_limit_mps(slip: float, nominal_mps: float = 1.0) -> float:\n    if slip >= 0.8:\n        return 0.0          # hold: the case is outside the validated envelope\n    if slip >= 0.5:\n        return round(nominal_mps * 0.4, 2)\n    return nominal_mps\n\n\n# examples/example_11_1.py\nfrom awsm.sim import slip_proxy, speed_limit_mps\n\nfor surface in (\"clean\", \"dusty\", \"wet\"):\n    for payload_kg in (1.0, 7.0):\n        slip = slip_proxy(surface, payload_kg)\n        print(f\"{surface:5s} {payload_kg:3.1f} kg  slip proxy {slip:.2f}  \"\n              f\"speed limit {speed_limit_mps(slip):.1f} m/s\")",
+  "output": "$ python examples/example_11_1.py\nclean 1.0 kg  slip proxy 0.22  speed limit 1.0 m/s\nclean 7.0 kg  slip proxy 0.38  speed limit 1.0 m/s\ndusty 1.0 kg  slip proxy 0.58  speed limit 0.4 m/s\ndusty 7.0 kg  slip proxy 0.73  speed limit 0.4 m/s\nwet   1.0 kg  slip proxy 0.83  speed limit 0.0 m/s\nwet   7.0 kg  slip proxy 0.98  speed limit 0.0 m/s",
+  "files": [
+   "awsm/sim.py",
+   "examples/example_11_1.py"
+  ]
+ },
+ "12-1": {
+  "caption": "Example 12-1. Inspect a candidate feature boundary",
+  "code": "# awsm/compile.py\ndef sweep_boundary(rows: list[tuple[float, bool]],\n                   candidates: tuple[float, ...]\n                   ) -> list[tuple[float, float, int, int]]:\n    \"\"\"For each threshold: accuracy, false accepts, false rejects.\"\"\"\n    results = []\n    for t in candidates:\n        false_accept = sum(1 for v, ok in rows if v >= t and not ok)\n        false_reject = sum(1 for v, ok in rows if v < t and ok)\n        accuracy = 1 - (false_accept + false_reject) / len(rows)\n        results.append((t, round(accuracy, 3), false_accept, false_reject))\n    return results\n\n\n# examples/example_12_1.py\nfrom awsm.compile import sweep_boundary\n\n# (motion score, did the scene really change?) labelled from replays\nrows = [(0.12, False), (0.21, False), (0.38, False), (0.44, True),\n        (0.47, False), (0.58, True), (0.72, True), (0.86, True)]\nprint(\"threshold  accuracy  false_accept  false_reject\")\nfor t, acc, fa, fr in sweep_boundary(rows, (0.3, 0.4, 0.5, 0.6)):\n    print(f\"{t:9.1f}  {acc:8.3f}  {fa:12d}  {fr:12d}\")",
+  "output": "$ python examples/example_12_1.py\nthreshold  accuracy  false_accept  false_reject\n      0.3     0.750             2             0\n      0.4     0.875             1             0\n      0.5     0.875             0             1\n      0.6     0.750             0             2",
+  "files": [
+   "awsm/compile.py",
+   "examples/example_12_1.py"
+  ]
+ },
+ "12-2": {
+  "caption": "Example 12-2. Compare a learned output with its compiled rule",
+  "code": "# awsm/compile.py\ndef disagreements(model, rule, rows: list[float]) -> list[tuple[float, bool, bool]]:\n    return [(x, model(x), rule(x)) for x in rows if model(x) != rule(x)]\n\n\n# examples/example_12_2.py\nfrom awsm.compile import disagreements\n\nmodel = lambda x: x >= 0.50      # what the learned detector does\nrule = lambda x: x >= 0.52       # the compiled rule we want to ship\nholdout = [0.10, 0.40, 0.505, 0.51, 0.55, 0.90]\nprint(disagreements(model, rule, holdout))",
+  "output": "$ python examples/example_12_2.py\n[(0.505, True, False), (0.51, True, False)]",
+  "files": [
+   "awsm/compile.py",
+   "examples/example_12_2.py"
+  ]
+ },
+ "12-3": {
+  "caption": "Example 12-3. Tune observation cadence inside a fixed envelope",
+  "code": "# awsm/compile.py\nARMS = (1, 2, 3, 4)      # qualified strides: infer on every Nth frame\nSAFE_ARM = 1\nMIN_SUCCESS = 0.95\n\n\n@dataclass\nclass MeanBandit:\n    \"\"\"Greedy over observed mean reward; a stand-in for a contextual bandit.\"\"\"\n    totals: dict = field(default_factory=lambda: {a: 0.0 for a in ARMS})\n    counts: dict = field(default_factory=lambda: {a: 0 for a in ARMS})\n    frozen: bool = False\n\n    def choose(self) -> int:\n        untried = [a for a in ARMS if self.counts[a] == 0]\n        if untried:\n            return untried[0]\n        return max(ARMS, key=lambda a: self.totals[a] / self.counts[a])\n\n    def update(self, arm: int, reward: float) -> None:\n        if not self.frozen:\n            self.totals[arm] += reward\n            self.counts[arm] += 1\n\n\nclass CadenceTuner:\n    def __init__(self, bandit: MeanBandit, allowed, log: list):\n        self.bandit, self.allowed, self.log = bandit, allowed, log\n        self.enabled, self.current = True, SAFE_ARM\n\n    def choose(self, sensors_fresh: bool) -> int:\n        if not self.enabled:\n            return SAFE_ARM              # stays here until a human re-enables tuning\n        if not sensors_fresh:\n            return self.rollback(\"stale_sensor_state\")\n        arm = self.bandit.choose()\n        if arm not in ARMS or not self.allowed(arm):\n            return self.rollback(\"validator_rejected_cadence\")\n        self.current = arm\n        self.log.append((\"cadence_selected\", arm))\n        return arm\n\n    def observe(self, arm: int, success_rate: float, cost: float) -> int:\n        reward = success_rate - cost\n        if not math.isfinite(reward) or success_rate < MIN_SUCCESS:\n            return self.rollback(\"success_gate_failed\")\n        self.bandit.update(arm, max(-1.0, min(1.0, reward)))\n        return self.current\n\n    def rollback(self, reason: str) -> int:\n        self.enabled, self.current = False, SAFE_ARM\n        self.bandit.frozen = True\n        self.log.append((\"rollback\", reason))\n        return SAFE_ARM\n\n\n# examples/example_12_3.py\nfrom awsm.compile import CadenceTuner, MeanBandit\n\nlog = []\ntuner = CadenceTuner(MeanBandit(), allowed=lambda stride: stride in (1, 2, 3, 4),\n                     log=log)\n# measured success rate and normalized compute cost for each qualified stride\nmeasured = {1: (0.99, 0.30), 2: (0.98, 0.15), 3: (0.97, 0.10), 4: (0.96, 0.06)}\nfor _ in range(6):\n    stride = tuner.choose(sensors_fresh=True)\n    tuner.observe(stride, *measured[stride])\nprint(\"selected stride after six shifts:\", tuner.current)\ntuner.observe(4, success_rate=0.91, cost=0.06)      # a bad night on stride 4\nprint(\"after the success gate failed:\", tuner.current, \"enabled:\", tuner.enabled)\nprint(\"next choice:\", tuner.choose(sensors_fresh=True))\nfor entry in log:\n    print(entry)",
+  "output": "$ python examples/example_12_3.py\nselected stride after six shifts: 4\nafter the success gate failed: 1 enabled: False\nnext choice: 1\n('cadence_selected', 1)\n('cadence_selected', 2)\n('cadence_selected', 3)\n('cadence_selected', 4)\n('cadence_selected', 4)\n('cadence_selected', 4)\n('rollback', 'success_gate_failed')",
+  "files": [
+   "awsm/compile.py",
+   "examples/example_12_3.py"
+  ]
+ },
+ "13-1": {
+  "caption": "Example 13-1. Use an explicit recovery state",
+  "code": "# awsm/control.py\nTRANSITIONS = {\n    \"moving\":          {\"obstacle\": \"controlled_stop\", \"clear\": \"moving\"},\n    \"controlled_stop\": {\"load_held\": \"await_review\", \"fault\": \"protective_stop\"},\n    \"await_review\":    {\"authorized\": \"recheck_state\", \"cancel\": \"idle\"},\n    \"recheck_state\":   {\"state_fresh\": \"moving\", \"state_stale\": \"await_review\"},\n    \"protective_stop\": {\"reset_by_person\": \"await_review\"},\n}\n\n\ndef next_state(state: str, event: str) -> str:\n    target = TRANSITIONS.get(state, {}).get(event)\n    if target is None:\n        raise ValueError(f\"no transition from {state!r} on {event!r}\")\n    return target\n\n\n# examples/example_13_1.py\nfrom awsm.control import next_state\n\nstate = \"moving\"\nfor event in (\"obstacle\", \"load_held\", \"authorized\", \"state_fresh\"):\n    state = next_state(state, event)\n    print(f\"{event:12s} -> {state}\")\ntry:\n    next_state(\"protective_stop\", \"authorized\")\nexcept ValueError as err:\n    print(\"refused:\", err)",
+  "output": "$ python examples/example_13_1.py\nobstacle     -> controlled_stop\nload_held    -> await_review\nauthorized   -> recheck_state\nstate_fresh  -> moving\nrefused: no transition from 'protective_stop' on 'authorized'",
+  "files": [
+   "awsm/control.py",
+   "examples/example_13_1.py"
+  ]
+ },
+ "13-2": {
+  "caption": "Example 13-2. Reject a command outside the control envelope",
+  "code": "# awsm/control.py\ndef check_command(speed_mps: float, duration_ms: int, *, max_speed_mps: float,\n                  max_duration_ms: int) -> tuple[bool, str]:\n    \"\"\"Reject, do not clamp: a planner that asks for 0.7 m/s in a 0.3 m/s\n    envelope has a wrong model of the world, and that is worth knowing.\"\"\"\n    from math import isfinite\n    if not all(isfinite(v) for v in (speed_mps, duration_ms,\n                                     max_speed_mps, max_duration_ms)):\n        return False, \"nonfinite_command_or_limit\"\n    if not 0 < duration_ms <= max_duration_ms:\n        return False, \"duration_outside_envelope\"\n    if abs(speed_mps) > max_speed_mps:\n        return False, \"speed_outside_envelope\"\n    return True, \"accepted\"\n\n\ndef stopping_distance_m(speed_mps: float, reaction_s: float,\n                        decel_mps2: float) -> float:\n    \"\"\"Reaction distance plus braking distance: v*t + v^2 / (2a).\"\"\"\n    return round(speed_mps * reaction_s + speed_mps ** 2 / (2 * decel_mps2), 3)\n\n\n# examples/example_13_2.py\nfrom awsm.control import check_command, stopping_distance_m\n\nfor speed, duration in [(0.7, 80), (-0.1, 80), (0.2, 500)]:\n    print(speed, duration, check_command(speed, duration, max_speed_mps=0.3,\n                                         max_duration_ms=150))\nprint(\"stopping distance at 1.0 m/s:\",\n      stopping_distance_m(1.0, reaction_s=0.15, decel_mps2=1.5), \"m\")",
+  "output": "$ python examples/example_13_2.py\n0.7 80 (False, 'speed_outside_envelope')\n-0.1 80 (True, 'accepted')\n0.2 500 (False, 'duration_outside_envelope')\nstopping distance at 1.0 m/s: 0.483 m",
+  "files": [
+   "awsm/control.py",
+   "examples/example_13_2.py"
+  ]
+ },
+ "13-3": {
+  "caption": "Example 13-3. Require a measured outcome before advancing the task",
+  "code": "# awsm/control.py\nREQUIRED_EVIDENCE = {\n    \"approach\": \"pose_within_tolerance\",\n    \"pick\": \"load_cell_delta_ok\",\n    \"travel\": \"arrived_at_bay_fiducial\",\n    \"place\": \"tote_at_destination\",\n}\n\n\ndef advance(stage: str, evidence: dict) -> str:\n    check = REQUIRED_EVIDENCE.get(stage)\n    if check is None:\n        return \"review_unknown_stage\"\n    if not evidence.get(check, False):\n        return \"hold_and_collect_evidence\"\n    return \"advance\"\n\n\n# examples/example_13_3.py\nfrom awsm.control import advance\n\nprint(advance(\"pick\", {\"load_cell_delta_ok\": True}))\nprint(advance(\"place\", {\"tote_at_destination\": False}))\nprint(advance(\"dance\", {}))",
+  "output": "$ python examples/example_13_3.py\nadvance\nhold_and_collect_evidence\nreview_unknown_stage",
+  "files": [
+   "awsm/control.py",
+   "examples/example_13_3.py"
+  ]
+ },
+ "14-1": {
+  "caption": "Example 14-1. Validate plan steps against skill contracts",
+  "code": "# awsm/skills.py\nSKILLS = {\n    \"observe\":      {\"needs\": set(),              \"gives\": {\"fresh_state\"}},\n    \"read_label\":   {\"needs\": {\"fresh_state\"},    \"gives\": {\"label_ok\"}},\n    \"pick_tote\":    {\"needs\": {\"label_ok\"},       \"gives\": {\"tote_held\"}},\n    \"navigate\":     {\"needs\": {\"tote_held\"},      \"gives\": {\"at_bay\"}},\n    \"place_tote\":   {\"needs\": {\"at_bay\"},         \"gives\": {\"tote_placed\"}},\n    \"request_help\": {\"needs\": set(),              \"gives\": set()},\n}\n\n\ndef validate_plan(plan: list[str]) -> tuple[bool, str]:\n    facts: set[str] = set()\n    for i, step in enumerate(plan):\n        skill = SKILLS.get(step)\n        if skill is None:\n            return False, f\"step {i}: unknown skill {step!r}\"\n        missing = skill[\"needs\"] - facts\n        if missing:\n            return False, f\"step {i}: {step} needs {sorted(missing)}\"\n        facts |= skill[\"gives\"]\n    return True, \"plan satisfies the contract\"\n\n\n# examples/example_14_1.py\nfrom awsm.skills import validate_plan\n\nplans = [[\"observe\", \"read_label\", \"pick_tote\", \"navigate\", \"place_tote\"],\n         [\"observe\", \"pick_tote\", \"navigate\", \"place_tote\"],\n         [\"observe\", \"unlock_all\"]]\nfor plan in plans:\n    print(validate_plan(plan))",
+  "output": "$ python examples/example_14_1.py\n(True, 'plan satisfies the contract')\n(False, \"step 1: pick_tote needs ['label_ok']\")\n(False, \"step 1: unknown skill 'unlock_all'\")",
+  "files": [
+   "awsm/skills.py",
+   "examples/example_14_1.py"
+  ]
+ },
+ "14-2": {
+  "caption": "Example 14-2. Persist a resumable task state",
+  "code": "# awsm/skills.py\n@dataclass(frozen=True)\nclass LedgerEntry:\n    task_id: str\n    stage: str\n    evidence_id: str\n\n\nclass TaskLedger:\n    \"\"\"Append-only. A stage is recorded only after its evidence exists.\"\"\"\n\n    def __init__(self) -> None:\n        self.entries: list[LedgerEntry] = []\n\n    def record(self, task_id: str, stage: str, evidence_id: str) -> None:\n        self.entries.append(LedgerEntry(task_id, stage, evidence_id))\n\n    def resume_point(self, task_id: str) -> dict:\n        done = [e for e in self.entries if e.task_id == task_id]\n        if not done:\n            return {\"resume_at\": \"observe\", \"reobserve_first\": True}\n        last = done[-1]\n        return {\"last_stage\": last.stage, \"evidence\": last.evidence_id,\n                \"reobserve_first\": True}   # the world moved while we were down\n\n\n# examples/example_14_2.py\nfrom awsm.skills import TaskLedger\n\nledger = TaskLedger()\nledger.record(\"t-0012\", \"tote_held\", \"ev-0012-pick\")\n# ... the edge computer reboots here ...\nprint(ledger.resume_point(\"t-0012\"))\nprint(ledger.resume_point(\"t-0013\"))",
+  "output": "$ python examples/example_14_2.py\n{'last_stage': 'tote_held', 'evidence': 'ev-0012-pick', 'reobserve_first': True}\n{'resume_at': 'observe', 'reobserve_first': True}",
+  "files": [
+   "awsm/skills.py",
+   "examples/example_14_2.py"
+  ]
+ },
+ "15-1": {
+  "caption": "Example 15-1. Check a staged latency budget",
+  "code": "# awsm/compute.py\ndef check_budget(stages_ms: dict[str, float], deadline_ms: float) -> dict:\n    total = sum(stages_ms.values())\n    slack = deadline_ms - total\n    return {\"total_ms\": total, \"slack_ms\": slack, \"within_deadline\": slack >= 0,\n            \"largest_stage\": max(stages_ms, key=stages_ms.get)}\n\n\n# examples/example_15_1.py\nfrom awsm.compute import check_budget\n\nstages_ms = {\"capture\": 12, \"queue\": 8, \"inference\": 35, \"planning\": 10,\n             \"controller\": 15, \"actuation\": 20}\nprint(check_budget(stages_ms, deadline_ms=120))",
+  "output": "$ python examples/example_15_1.py\n{'total_ms': 100, 'slack_ms': 20, 'within_deadline': True, 'largest_stage': 'inference'}",
+  "files": [
+   "awsm/compute.py",
+   "examples/example_15_1.py"
+  ]
+ },
+ "15-2": {
+  "caption": "Example 15-2. Reject results computed from a stale frame",
+  "code": "# awsm/compute.py\ndef result_is_usable(source_frame: int, current_frame: int,\n                     max_lag_frames: int = 2) -> bool:\n    lag = current_frame - source_frame\n    return 0 <= lag <= max_lag_frames\n\n\n# examples/example_15_2.py\nfrom awsm.compute import result_is_usable\n\ncurrent = 10\nfor source in (9, 8, 3, 11):\n    print(f\"result from frame {source:2d} at frame {current}:\",\n          result_is_usable(source, current))",
+  "output": "$ python examples/example_15_2.py\nresult from frame  9 at frame 10: True\nresult from frame  8 at frame 10: True\nresult from frame  3 at frame 10: False\nresult from frame 11 at frame 10: False",
+  "files": [
+   "awsm/compute.py",
+   "examples/example_15_2.py"
+  ]
+ },
+ "15-3": {
+  "caption": "Example 15-3. Gate a quantized candidate on held-out score, latency, and memory",
+  "code": "# awsm/compute.py\nfrom math import isfinite\n\n@dataclass(frozen=True)\nclass CandidateReport:\n    task_score: float      # held-out score measured on the target device\n    p99_latency_ms: float\n    peak_memory_mb: float\n\n\ndef release_gate(baseline: CandidateReport, candidate: CandidateReport, *,\n                 max_score_loss: float, latency_budget_ms: float,\n                 memory_budget_mb: float) -> list[str]:\n    values = (baseline.task_score, candidate.task_score,\n              candidate.p99_latency_ms, candidate.peak_memory_mb,\n              max_score_loss, latency_budget_ms, memory_budget_mb)\n    if not all(isfinite(x) and x >= 0 for x in values):\n        return [\"invalid_measurement\"]\n    failures = []\n    if candidate.task_score < baseline.task_score - max_score_loss:\n        failures.append(\"held_out_score\")\n    if candidate.p99_latency_ms > latency_budget_ms:\n        failures.append(\"p99_latency\")\n    if candidate.peak_memory_mb > memory_budget_mb:\n        failures.append(\"memory\")\n    return failures          # empty list: eligible for signing\n\n\n# examples/example_15_3.py\nfrom awsm.compute import CandidateReport, release_gate\n\nfp32 = CandidateReport(task_score=0.962, p99_latency_ms=41.0, peak_memory_mb=610)\nint8 = CandidateReport(task_score=0.955, p99_latency_ms=19.5, peak_memory_mb=240)\nbad8 = CandidateReport(task_score=0.931, p99_latency_ms=18.9, peak_memory_mb=238)\nfor name, candidate in ((\"int8\", int8), (\"int8 (bad calibration)\", bad8)):\n    failures = release_gate(fp32, candidate, max_score_loss=0.01,\n                            latency_budget_ms=35, memory_budget_mb=512)\n    print(f\"{name:24s}\", failures or \"eligible for signing\")",
+  "output": "$ python examples/example_15_3.py\nint8                     eligible for signing\nint8 (bad calibration)   ['held_out_score']",
+  "files": [
+   "awsm/compute.py",
+   "examples/example_15_3.py"
+  ]
+ },
+ "15-4": {
+  "caption": "Example 15-4. Go: health-aware fleet endpoint and expiring command lease",
+  "code": "func (s *Server) Plan(w http.ResponseWriter, r *http.Request) {\n    robot := r.PathValue(\"robot\") // e.g. \"awsm-03\"\n    if !s.planner.Healthy() {\n        http.Error(w, \"planner degraded\", http.StatusServiceUnavailable)\n        return\n    }\n    lease, err := s.leases.Current(r.Context(), robot)\n    if err != nil || !lease.ValidAt(time.Now()) {\n        http.Error(w, \"lease expired\", http.StatusConflict)\n        return\n    }\n    request := decodePlanRequest(r)\n    if request.RobotID != robot || request.StateVersion == \"\" {\n        http.Error(w, \"invalid state\", http.StatusBadRequest)\n        return\n    }\n    result, err := s.planner.Plan(r.Context(), request)\n    if err != nil {\n        http.Error(w, \"planner unavailable\", http.StatusServiceUnavailable)\n        return\n    }\n    writeJSON(w, result.WithExpiry(lease.ExpiresAt))\n}",
+  "output": null,
+  "files": [
+   "reference/plan_handler.go"
+  ]
+ },
+ "15-5": {
+  "caption": "Example 15-5. Rust: heartbeat watchdog with an explicit safe-stop result",
+  "code": "fn tick<D: Driver>(\n    driver: &mut D,\n    last_heartbeat: Instant,\n    now: Instant,\n    max_age: Duration,\n) -> Result<Mode, DriverError> {\n    let age = now.saturating_duration_since(last_heartbeat);\n    if age > max_age {\n        driver.safe_stop()?;\n        return Ok(Mode::SafeStop);\n    }\n    match driver.health() {\n        Ok(Health::Ready) => Ok(Mode::Running),\n        Ok(Health::Degraded(reason)) => {\n            driver.safe_stop()?;\n            Err(DriverError::Degraded(reason))\n        }\n        Err(error) => {\n            driver.safe_stop()?;\n            Err(error)\n        }\n    }\n}",
+  "output": null,
+  "files": [
+   "reference/watchdog.rs"
+  ]
+ },
+ "15-6": {
+  "caption": "Example 15-6. Check freshness before using a model result in C",
+  "code": "#include <stdbool.h>\n#include <math.h>\n\ntypedef enum { HOLD, CHECK_LOCALLY, USE_RULE } Decision;\n\nDecision choose_action(bool fresh, bool runtime_ok, float score) {\n    if (!fresh) return HOLD;\n    if (!runtime_ok || !isfinite(score) || score < 0 || score > 1)\n        return USE_RULE;\n    return score >= 0.9f ? CHECK_LOCALLY : HOLD;\n}",
+  "output": null,
+  "files": [
+   "reference/choose_action.c"
+  ]
+ },
+ "15-7": {
+  "caption": "Example 15-7. Lower an ExecuTorch candidate and gate the measured bytes",
+  "code": "from hashlib import sha256\n\nimport torch\nfrom executorch.exir import to_edge_transform_and_lower\nfrom awsm.compute import release_gate\n\n\ndef build_candidate(model, sample, holdout, target, baseline):\n    graph = torch.export.export(model.eval(), (sample,))\n    edge = to_edge_transform_and_lower(\n        graph, partitioner=[target.partitioner()]\n    )\n    data = edge.to_executorch().buffer\n    digest = sha256(data).hexdigest()\n    report = target.measure(data, holdout)\n    failures = release_gate(\n        baseline, report, max_score_loss=0.01,\n        latency_budget_ms=target.latency_budget_ms,\n        memory_budget_mb=target.memory_budget_mb,\n    )\n    if failures:\n        raise ValueError(failures)\n    target.verify_manifest(digest)\n    return target.sign(data)",
+  "output": null,
+  "files": [
+   "reference/export_pipeline.py"
+  ]
+ },
+ "15-8": {
+  "caption": "Example 15-8. Idempotent receiver for a bounded action batch",
+  "code": "# awsm/compute.py\n@dataclass(frozen=True)\nclass ActionBatch:\n    robot_id: str\n    sequence: int\n    idempotency_key: str\n    state_version: int\n    expires_ms: int\n    steps: tuple\n\n\n@dataclass\nclass IdempotentReceiver:\n    robot_id: str\n    state_version: int = 0\n    next_sequence: int = 1\n    results: dict = field(default_factory=dict)\n\n    def receive(self, batch: ActionBatch, now_ms: int, execute) -> str:\n        if batch.robot_id != self.robot_id:\n            return \"reject:wrong_robot\"\n        if batch.idempotency_key in self.results:\n            return self.results[batch.idempotency_key]   # retry: same answer\n        if now_ms >= batch.expires_ms:\n            return \"reject:expired\"\n        if batch.sequence != self.next_sequence:\n            return \"reject:sequence_gap_or_replay\"\n        if batch.state_version != self.state_version:\n            return \"reject:stale_state\"\n        outcome = execute(batch.steps)\n        self.results[batch.idempotency_key] = outcome\n        self.next_sequence += 1\n        return outcome\n\n\n# examples/example_15_8.py\nfrom awsm.compute import ActionBatch, IdempotentReceiver\n\nrobot = IdempotentReceiver(\"awsm-03\", state_version=17)\nexecute = lambda steps: f\"executed {len(steps)} steps\"\nbatch = ActionBatch(\"awsm-03\", 1, \"plan-88/1\", 17, 5_300, ((0.4, 100),) * 3)\nprint(robot.receive(batch, 5_000, execute))\nprint(robot.receive(batch, 5_050, execute))                  # network retry\nlate = ActionBatch(\"awsm-03\", 2, \"plan-88/2\", 17, 5_100, ((0.4, 100),))\nprint(robot.receive(late, 5_200, execute))\nskip = ActionBatch(\"awsm-03\", 3, \"plan-88/3\", 17, 6_000, ((0.4, 100),))\nprint(robot.receive(skip, 5_200, execute))",
+  "output": "$ python examples/example_15_8.py\nexecuted 3 steps\nexecuted 3 steps\nreject:expired\nreject:sequence_gap_or_replay",
+  "files": [
+   "awsm/compute.py",
+   "examples/example_15_8.py"
+  ]
+ },
+ "15-9": {
+  "caption": "Example 15-9. Circuit breaker with an edge fallback",
+  "code": "# awsm/compute.py\nclass PlannerCall:\n    \"\"\"Remote planner with a circuit breaker and a qualified edge fallback.\"\"\"\n\n    def __init__(self, remote, edge, events: list, max_failures: int = 3):\n        self.remote, self.edge, self.events = remote, edge, events\n        self.max_failures = max_failures\n        self.failures = 0\n        self.open = False\n\n    def plan(self, request: dict) -> tuple[str, object]:\n        if self.open:\n            return \"edge\", self.edge(request)\n        try:\n            result = self.remote(request)\n        except TimeoutError:\n            self.failures += 1\n            if self.failures >= self.max_failures:\n                self.open = True\n                self.events.append((\"planner_circuit_open\", request[\"task_id\"]))\n            return \"edge\", self.edge(request)\n        self.failures = 0\n        return \"remote\", result\n\n    def probe(self, healthy: bool, task_id: str) -> None:\n        if self.open and healthy:\n            self.open, self.failures = False, 0\n            self.events.append((\"planner_circuit_closed\", task_id))\n\n\n# examples/example_15_9.py\nfrom awsm.compute import PlannerCall\n\ndef remote(request):\n    raise TimeoutError(\"fleet server unreachable\")\n\nedge = lambda request: f\"edge-route:{request['bay']}\"\nevents = []\nplanner = PlannerCall(remote, edge, events, max_failures=3)\nfor i in range(4):\n    print(planner.plan({\"task_id\": f\"t-{i}\", \"bay\": \"N3\"}), planner.open)\nplanner.probe(healthy=True, task_id=\"t-4\")\nprint(events)",
+  "output": "$ python examples/example_15_9.py\n('edge', 'edge-route:N3') False\n('edge', 'edge-route:N3') False\n('edge', 'edge-route:N3') True\n('edge', 'edge-route:N3') True\n[('planner_circuit_open', 't-2'), ('planner_circuit_closed', 't-4')]",
+  "files": [
+   "awsm/compute.py",
+   "examples/example_15_9.py"
+  ]
+ },
+ "16-1": {
+  "caption": "Example 16-1. Propagate position uncertainty during dead reckoning",
+  "code": "# awsm/navigation.py\n@dataclass\nclass DeadReckoning:\n    x: float = 0.0\n    y: float = 0.0\n    sigma0_m: float = 0.02          # 1-sigma uncertainty at the last fix\n    noise_m2_per_m: float = 1e-4    # random wheel noise: variance grows with distance\n    scale_error: float = 0.005      # wheel-radius bias grows with travel\n    since_fix_m: float = 0.0\n\n    @property\n    def sigma_m(self) -> float:\n        d = self.since_fix_m\n        return math.sqrt(self.sigma0_m ** 2 + self.noise_m2_per_m * d\n                         + (self.scale_error * d) ** 2)\n\n    def step(self, speed_mps: float, heading_rad: float, dt_s: float) -> None:\n        distance = abs(speed_mps) * dt_s\n        self.x += distance * math.cos(heading_rad)\n        self.y += distance * math.sin(heading_rad)\n        self.since_fix_m += distance\n\n    def fiducial_fix(self, x: float, y: float, sigma_m: float = 0.01) -> None:\n        self.x, self.y = x, y\n        self.sigma0_m, self.since_fix_m = sigma_m, 0.0\n\n    def may_dock(self, tolerance_m: float, k: float = 2.0) -> bool:\n        return k * self.sigma_m <= tolerance_m\n\n\n# examples/example_16_1.py\nfrom awsm.navigation import DeadReckoning, route_to\n\ncorridor, waypoints = route_to(\"N2\")\nnav = DeadReckoning()\nfor (name_a, xa, _), (name_b, xb, _) in zip(waypoints, waypoints[1:]):\n    nav.step(speed_mps=1.0, heading_rad=0.0, dt_s=xb - xa)\n    print(f\"{name_a:>8s} -> {name_b:8s} x={nav.x:5.2f} m  sigma={nav.sigma_m:.3f} m\")\nprint(\"may dock (5 cm):\", nav.may_dock(0.05))\nnav.fiducial_fix(18.0, 0.0)\nprint(\"after bay fiducial, sigma\", nav.sigma_m, \"may dock:\", nav.may_dock(0.05))",
+  "output": "$ python examples/example_16_1.py\n   bench -> crossing x= 6.00 m  sigma=0.044 m\ncrossing -> N1       x=14.00 m  sigma=0.082 m\n      N1 -> N2       x=18.00 m  sigma=0.101 m\nmay dock (5 cm): False\nafter bay fiducial, sigma 0.01 may dock: True",
+  "files": [
+   "awsm/navigation.py",
+   "examples/example_16_1.py"
+  ]
+ },
+ "17-1": {
+  "caption": "Example 17-1. Write deterministic events and correlate them by task",
+  "code": "# awsm/trace.py\n@dataclass(frozen=True)\nclass Event:\n    task_id: str          # correlates robot, edge, and fleet-server records\n    robot_id: str\n    t_ms: int             # robot monotonic time, not wall-clock time\n    component: str\n    version: str\n    kind: str\n    payload: dict = field(default_factory=dict)\n\n    def to_json(self) -> str:\n        return json.dumps(asdict(self), separators=(\",\", \":\"), sort_keys=True)\n\n\ndef correlate(events: list[Event], task_id: str) -> list[Event]:\n    # sorted() is stable: events with equal timestamps keep their write order\n    return sorted((e for e in events if e.task_id == task_id),\n                  key=lambda e: e.t_ms)\n\n\n# examples/example_17_1.py\nfrom awsm.trace import TraceLog, correlate\n\nlog = TraceLog()\nlog.write(\"t-8\", \"awsm-03\", 100, \"camera\", \"1.0.0\", \"frame\", {\"seq\": 41})\nlog.write(\"t-7\", \"awsm-05\", 110, \"safety\", \"1.0.0\", \"protective_stop\", {})\nlog.write(\"t-8\", \"awsm-03\", 125, \"planner\", \"1.0.0\", \"plan\", {\"source\": \"edge\"})\nlog.write(\"t-8\", \"awsm-03\", 125, \"control\", \"1.0.0\", \"command\", {\"mps\": 0.4})\nfor event in correlate(log.events, \"t-8\"):\n    print(event.to_json())",
+  "output": "$ python examples/example_17_1.py\n{\"component\":\"camera\",\"kind\":\"frame\",\"payload\":{\"seq\":41},\"robot_id\":\"awsm-03\",\"t_ms\":100,\"task_id\":\"t-8\",\"version\":\"1.0.0\"}\n{\"component\":\"planner\",\"kind\":\"plan\",\"payload\":{\"source\":\"edge\"},\"robot_id\":\"awsm-03\",\"t_ms\":125,\"task_id\":\"t-8\",\"version\":\"1.0.0\"}\n{\"component\":\"control\",\"kind\":\"command\",\"payload\":{\"mps\":0.4},\"robot_id\":\"awsm-03\",\"t_ms\":125,\"task_id\":\"t-8\",\"version\":\"1.0.0\"}",
+  "files": [
+   "awsm/trace.py",
+   "examples/example_17_1.py"
+  ]
+ },
+ "17-2": {
+  "caption": "Example 17-2. Replay a decision from a recorded shift",
+  "code": "# awsm/trace.py\ndef motion_decision(record: dict) -> str:\n    \"\"\"Pure function of a recorded input: the same record gives the same answer.\"\"\"\n    if record[\"age_ms\"] > record[\"max_age_ms\"]:\n        return \"refresh\"\n    if record[\"confidence\"] < record[\"min_confidence\"]:\n        return \"defer\"\n    return \"continue\"\n\n\ndef replay(events: list[Event], task_id: str) -> list[tuple[str, str, bool]]:\n    checks = []\n    for e in correlate(events, task_id):\n        if e.kind == \"motion_decision\":\n            again = motion_decision(e.payload[\"inputs\"])\n            checks.append((e.payload[\"decision\"], again,\n                           again == e.payload[\"decision\"]))\n    return checks\n\n\n# examples/example_17_2.py\nfrom awsm.mission import Shift, deliver, make_planner\nfrom awsm.sim import FloorWorld\nfrom awsm.trace import replay\n\nshift = Shift(planner=make_planner([]))\nworld = FloorWorld(seed=7)\nresults = [deliver(world.trip(i), shift) for i in range(200)]\nstale = [r.task_id for r in results\n         if any(e.task_id == r.task_id and e.payload.get(\"decision\") == \"refresh\"\n                for e in shift.trace.events)]\nprint(len(stale), \"trips refreshed a stale frame; replaying\", stale[0])\nfor recorded, again, same in replay(shift.trace.events, stale[0]):\n    print(f\"recorded={recorded:8s} replayed={again:8s} same={same}\")",
+  "output": "$ python examples/example_17_2.py\n8 trips refreshed a stale frame; replaying t-0057\nrecorded=refresh  replayed=refresh  same=True\nrecorded=continue replayed=continue same=True",
+  "files": [
+   "awsm/trace.py",
+   "examples/example_17_2.py"
+  ]
+ },
+ "17-3": {
+  "caption": "Example 17-3. Trace a planner call and record request age",
+  "code": "from opentelemetry import trace\nfrom time import monotonic\n\ntracer = trace.get_tracer(\"awsm.planner\")\n\ndef request_plan(client, request):\n    with tracer.start_as_current_span(\"planner.request\") as span:\n        age_ms = (monotonic() - request.observed_at) * 1000\n        span.set_attribute(\"episode.id\", request.episode_id)\n        span.set_attribute(\"robot.id\", request.robot_id)\n        span.set_attribute(\"state.version\", request.state_version)\n        span.set_attribute(\"request.age_ms\", age_ms)\n        if age_ms > request.max_age_ms:\n            span.set_attribute(\"fallback\", \"edge\")\n            return request.edge_planner.plan(request)\n        try:\n            result = client.plan(request, timeout=request.deadline_s)\n            span.add_event(\"planner.response_received\")\n            return result\n        except TimeoutError:\n            span.set_attribute(\"error.type\", \"timeout\")\n            return request.edge_planner.plan(request)",
+  "output": null,
+  "files": [
+   "reference/planner_span.py"
+  ]
+ },
+ "18-1": {
+  "caption": "Example 18-1. Report zero failures with an honest upper bound",
+  "code": "# awsm/evaluation.py\ndef rule_of_three(trials: int) -> float:\n    \"\"\"Approximate 95% upper bound on the failure rate after zero failures.\"\"\"\n    if trials <= 0:\n        raise ValueError(\"trials must be positive\")\n    return min(1.0, 3.0 / trials)\n\n\ndef wilson_interval(failures: int, trials: int,\n                    z: float = 1.96) -> tuple[float, float]:\n    \"\"\"Wilson score interval for a failure proportion (works for zero failures).\"\"\"\n    if trials <= 0:\n        raise ValueError(\"trials must be positive\")\n    p = failures / trials\n    denom = 1 + z * z / trials\n    centre = (p + z * z / (2 * trials)) / denom\n    half = z * math.sqrt(p * (1 - p) / trials + z * z / (4 * trials * trials)) / denom\n    return round(max(0.0, centre - half), 4), round(min(1.0, centre + half), 4)\n\n\n# examples/example_18_1.py\nfrom awsm.evaluation import rule_of_three, wilson_interval\n\nfor failures, trials in [(0, 20), (0, 100), (0, 1000), (3, 200)]:\n    low, high = wilson_interval(failures, trials)\n    r3 = f\"{rule_of_three(trials):.4f}\" if failures == 0 else \"  n/a \"\n    print(f\"{failures}/{trials:<5d} rule of three {r3}   \"\n          f\"Wilson 95% {low:.4f}-{high:.4f}\")",
+  "output": "$ python examples/example_18_1.py\n0/20    rule of three 0.1500   Wilson 95% 0.0000-0.1611\n0/100   rule of three 0.0300   Wilson 95% 0.0000-0.0370\n0/1000  rule of three 0.0030   Wilson 95% 0.0000-0.0038\n3/200   rule of three   n/a    Wilson 95% 0.0051-0.0432",
+  "files": [
+   "awsm/evaluation.py",
+   "examples/example_18_1.py"
+  ]
+ },
+ "19-1": {
+  "caption": "Example 19-1. Keep the stop independent of the planner",
+  "code": "# awsm/safety.py\n@dataclass(frozen=True)\nclass SafetyState:\n    \"\"\"Owned by the safety controller, fed by the scanner, bumper, and e-stop.\n    Nothing in the planner or the fleet server can write to it.\"\"\"\n    protective_stop: bool\n    scanner_field: str        # \"clear\", \"warning\", or \"protective\"\n    max_speed_mps: float      # set by the active scanner field\n    active_task: str | None\n\n\ndef authorize_motion(request: dict, safety: SafetyState) -> tuple[bool, str]:\n    if safety.protective_stop or safety.scanner_field == \"protective\":\n        return False, \"protective_stop_active\"\n    if request[\"speed_mps\"] > safety.max_speed_mps:\n        return False, \"speed_above_field_limit\"\n    if request[\"task_id\"] != safety.active_task:\n        return False, \"task_scope_mismatch\"\n    return True, \"accepted_for_controller_review\"\n\n\n# examples/example_19_1.py\nfrom awsm.safety import SafetyState, authorize_motion\n\nrequest = {\"speed_mps\": 0.8, \"task_id\": \"t-2\"}\nstates = [SafetyState(True, \"clear\", 1.0, \"t-2\"),\n          SafetyState(False, \"warning\", 0.3, \"t-2\"),\n          SafetyState(False, \"clear\", 1.0, \"t-9\"),\n          SafetyState(False, \"clear\", 1.0, \"t-2\")]\nfor state in states:\n    print(f\"{state.scanner_field:8s} stop={state.protective_stop!s:5s}\",\n          authorize_motion(request, state))",
+  "output": "$ python examples/example_19_1.py\nclear    stop=True  (False, 'protective_stop_active')\nwarning  stop=False (False, 'speed_above_field_limit')\nclear    stop=False (False, 'task_scope_mismatch')\nclear    stop=False (True, 'accepted_for_controller_review')",
+  "files": [
+   "awsm/safety.py",
+   "examples/example_19_1.py"
+  ]
+ },
+ "20-1": {
+  "caption": "Example 20-1. Expand a canary only after evidence",
+  "code": "# awsm/fleet.py\ndef rollout_decision(robot_hours: float, critical_events: int,\n                     assist_rate: float, baseline_assist_rate: float,\n                     min_robot_hours: float = 40.0) -> str:\n    if critical_events > 0:\n        return \"rollback_and_investigate\"\n    if robot_hours < min_robot_hours:\n        return \"hold_canary\"\n    if assist_rate > 1.5 * baseline_assist_rate:\n        return \"hold_and_review_assists\"\n    return \"propose_next_cohort\"      # a person approves the expansion\n\n\n# examples/example_20_1.py\nfrom awsm.fleet import rollout_decision\n\nbaseline = 0.08                               # assists per delivery, prior release\nfor hours, critical, assist_rate in [(12, 0, 0.07), (48, 1, 0.06),\n                                     (48, 0, 0.14), (48, 0, 0.07)]:\n    print(f\"{hours:3d} h, {critical} critical, assist {assist_rate:.2f} ->\",\n          rollout_decision(hours, critical, assist_rate, baseline))",
+  "output": "$ python examples/example_20_1.py\n 12 h, 0 critical, assist 0.07 -> hold_canary\n 48 h, 1 critical, assist 0.06 -> rollback_and_investigate\n 48 h, 0 critical, assist 0.14 -> hold_and_review_assists\n 48 h, 0 critical, assist 0.07 -> propose_next_cohort",
+  "files": [
+   "awsm/fleet.py",
+   "examples/example_20_1.py"
+  ]
+ },
+ "20-2": {
+  "caption": "Example 20-2. Activate a release in an A/B slot and check configuration drift",
+  "code": "# awsm/fleet.py\n@dataclass\nclass Device:\n    slots: dict = field(default_factory=lambda: {\"A\": \"rel-41\", \"B\": None})\n    active: str = \"A\"\n    log: list = field(default_factory=list)\n\n    def activate(self, digest: str, signature_ok: bool, boots: bool,\n                 task_probe_ok: bool) -> str:\n        inactive = \"B\" if self.active == \"A\" else \"A\"\n        if not signature_ok:\n            return self._rollback(\"signature\", digest)\n        self.slots[inactive] = digest\n        if not boots:\n            return self._rollback(\"boot\", digest)\n        if not task_probe_ok:\n            return self._rollback(\"task_probe\", digest)\n        previous, self.active = self.slots[self.active], inactive\n        self.log.append((\"release_active\", digest, previous))\n        return f\"active:{digest}\"\n\n    def _rollback(self, reason: str, digest: str) -> str:\n        self.log.append((\"rollback\", reason, digest))\n        return f\"kept:{self.slots[self.active]}\"\n\n\ndef config_drift(expected: dict, reported: dict) -> dict:\n    keys = expected.keys() | reported.keys()\n    return {k: (expected.get(k), reported.get(k)) for k in sorted(keys)\n            if expected.get(k) != reported.get(k)}\n\n\n# examples/example_20_2.py\nfrom awsm.fleet import Device, config_drift\n\ndevice = Device()\nprint(device.activate(\"rel-42\", signature_ok=True, boots=True, task_probe_ok=False))\nprint(device.activate(\"rel-42\", signature_ok=True, boots=True, task_probe_ok=True))\nprint(device.log)\nprint(config_drift({\"model\": \"rel-42\", \"max_speed_mps\": 1.0},\n                   {\"model\": \"rel-42\", \"max_speed_mps\": 1.2}))",
+  "output": "$ python examples/example_20_2.py\nkept:rel-41\nactive:rel-42\n[('rollback', 'task_probe', 'rel-42'), ('release_active', 'rel-42', 'rel-41')]\n{'max_speed_mps': (1.0, 1.2)}",
+  "files": [
+   "awsm/fleet.py",
+   "examples/example_20_2.py"
+  ]
+ },
+ "21-1": {
+  "caption": "Example 21-1. Gate coding-agent tools by risk",
+  "code": "# awsm/agent_policy.py\nTOOL_RISK = {\n    \"read_file\": \"low\",\n    \"search\": \"low\",\n    \"run_tests\": \"low\",\n    \"write_patch\": \"medium\",     # needs an approved task\n    \"edit_safety_config\": \"high\",  # never delegated to an agent\n    \"deploy\": \"high\",\n}\n\n\ndef authorize_tool(tool: str, *, scope: str, task_approved: bool) -> tuple[bool, str]:\n    risk = TOOL_RISK.get(tool)\n    if risk is None:\n        return False, \"unknown_tool\"\n    if scope != \"awsm-delivery-robot\":\n        return False, \"outside_repository\"\n    if risk == \"high\":\n        return False, \"human_only\"\n    if risk == \"medium\" and not task_approved:\n        return False, \"needs_approved_task\"\n    return True, \"allowed\"\n\n\n# examples/example_21_1.py\nfrom awsm.agent_policy import authorize_tool\n\nfor tool, approved in [(\"read_file\", False), (\"write_patch\", False),\n                       (\"write_patch\", True), (\"edit_safety_config\", True),\n                       (\"deploy\", True)]:\n    print(f\"{tool:18s} approved={approved!s:5s}\",\n          authorize_tool(tool, scope=\"awsm-delivery-robot\", task_approved=approved))",
+  "output": "$ python examples/example_21_1.py\nread_file          approved=False (True, 'allowed')\nwrite_patch        approved=False (False, 'needs_approved_task')\nwrite_patch        approved=True  (True, 'allowed')\nedit_safety_config approved=True  (False, 'human_only')\ndeploy             approved=True  (False, 'human_only')",
+  "files": [
+   "awsm/agent_policy.py",
+   "examples/example_21_1.py"
+  ]
+ },
+ "22-1": {
+  "caption": "Example 22-1. Keep exposure and outcomes together",
+  "code": "# awsm/exposure.py\ndef rate_report(events: int, exposure: float, unit: str, per: float,\n                *, period: str, source: str) -> dict:\n    if exposure <= 0:\n        raise ValueError(\"exposure must be positive\")\n    report = {\"period\": period, \"source\": source, \"events\": events,\n              \"exposure\": f\"{exposure:,.0f} {unit}\",\n              \"rate\": f\"{events / exposure * per:.2f} per {per:,.0f} {unit}\"}\n    if events == 0:\n        bound = rule_of_three(int(exposure)) * per\n        report[\"upper_95\"] = f\"<= {bound:.2f} per {per:,.0f} {unit} (rule of three)\"\n    return report\n\n\n# examples/example_22_1.py\nfrom awsm.exposure import rate_report\n\n# an illustrative robotaxi report, and the awsm pilot's own numbers\nprint(rate_report(0, 1_900_000, \"miles\", 1_000_000,\n                  period=\"one quarter\", source=\"hypothetical operator report\"))\nprint(rate_report(16, 194, \"deliveries\", 1_000,\n                  period=\"sim shift, seed 7\", source=\"run_shift.py\"))",
+  "output": "$ python examples/example_22_1.py\n{'period': 'one quarter', 'source': 'hypothetical operator report', 'events': 0, 'exposure': '1,900,000 miles', 'rate': '0.00 per 1,000,000 miles', 'upper_95': '<= 1.58 per 1,000,000 miles (rule of three)'}\n{'period': 'sim shift, seed 7', 'source': 'run_shift.py', 'events': 16, 'exposure': '194 deliveries', 'rate': '82.47 per 1,000 deliveries'}",
+  "files": [
+   "awsm/exposure.py",
+   "examples/example_22_1.py"
+  ]
+ },
+ "23-1": {
+  "caption": "Example 23-1. Accept a task only within the tested scope",
+  "code": "# awsm/scope.py\ndef within_tested_scope(task: dict, tested: dict) -> tuple[bool, list[str]]:\n    \"\"\"tested maps each condition to the set of values covered by evaluation.\"\"\"\n    gaps = [f\"{key}={task.get(key)!r}\" for key, allowed in tested.items()\n            if task.get(key) not in allowed]\n    return not gaps, gaps\n\n\n# examples/example_23_1.py\nfrom awsm.scope import within_tested_scope\n\nhousehold = {\"room\": {\"laundry\"}, \"fixture\": {\"washer-a\"},\n             \"path\": {\"clear\"}, \"supervisor\": {\"present\"}}\nprint(within_tested_scope({\"room\": \"laundry\", \"fixture\": \"washer-a\",\n                           \"path\": \"cluttered\", \"supervisor\": \"present\"}, household))\nawsm = {\"route\": {\"C1\", \"C2\"}, \"shift\": {\"night\"}, \"payload\": {\"tote\", \"white mug\"}}\nprint(within_tested_scope({\"route\": \"freight_elevator\", \"shift\": \"night\",\n                           \"payload\": \"tote\"}, awsm))",
+  "output": "$ python examples/example_23_1.py\n(False, [\"path='cluttered'\"])\n(False, [\"route='freight_elevator'\"])",
+  "files": [
+   "awsm/scope.py",
+   "examples/example_23_1.py"
+  ]
+ },
+ "24-1": {
+  "caption": "Example 24-1. Calculate cost per useful delivery, including assists",
+  "code": "# awsm/economics.py\ndef cost_per_useful_delivery(fixed_costs: dict[str, float], useful_deliveries: int,\n                             assist_minutes: float, labor_per_minute: float) -> dict:\n    \"\"\"A delivery is useful when the tote reached the right bay, verified.\n    Human assists are a cost of the robot, not a separate budget line.\"\"\"\n    if useful_deliveries <= 0:\n        raise ValueError(\"no useful deliveries: the unit cost is undefined\")\n    assist_cost = assist_minutes * labor_per_minute\n    total = sum(fixed_costs.values()) + assist_cost\n    return {\"total\": round(total, 2), \"assist_cost\": round(assist_cost, 2),\n            \"per_useful_delivery\": round(total / useful_deliveries, 2)}\n\n\n# examples/example_24_1.py\nfrom awsm.economics import cost_per_useful_delivery\n\nmonthly = {\"hardware\": 12_000, \"support\": 4_000, \"energy\": 500, \"repairs\": 1_500}\nprint(cost_per_useful_delivery(monthly, 3_600, assist_minutes=0,\n                               labor_per_minute=0.75))\nprint(cost_per_useful_delivery(monthly, 3_600, assist_minutes=720,\n                               labor_per_minute=0.75))",
+  "output": "$ python examples/example_24_1.py\n{'total': 18000.0, 'assist_cost': 0.0, 'per_useful_delivery': 5.0}\n{'total': 18540.0, 'assist_cost': 540.0, 'per_useful_delivery': 5.15}",
+  "files": [
+   "awsm/economics.py",
+   "examples/example_24_1.py"
+  ]
+ },
+ "C-1": {
+  "caption": "Example C-1. Debounce a BLE zone transition",
+  "code": "# awsm/ble.py\n@dataclass\nclass ZoneDebouncer:\n    enter_dbm: float = -66.0\n    exit_dbm: float = -74.0\n    enter_dwell_s: float = 1.5\n    exit_dwell_s: float = 3.0\n    max_age_s: float = 5.0\n    state: str = \"unknown\"\n    candidate: str | None = None\n    candidate_since: float | None = None\n    observed_at: float | None = None\n\n    def update(self, now_s: float, rssi_dbm: float | None) -> str:\n        if rssi_dbm is None:\n            return self._expire(now_s)\n        self.observed_at = now_s\n        if rssi_dbm >= self.enter_dbm:\n            return self._candidate(\"inside\", now_s, self.enter_dwell_s)\n        if rssi_dbm <= self.exit_dbm:\n            return self._candidate(\"outside\", now_s, self.exit_dwell_s)\n        self.candidate = None\n        self.candidate_since = None\n        return self._expire(now_s)\n\n    def _candidate(self, target: str, now_s: float, dwell_s: float) -> str:\n        if self.candidate != target:\n            self.candidate = target\n            self.candidate_since = now_s\n        elif now_s - self.candidate_since >= dwell_s:\n            self.state = target\n            self.candidate = None\n            self.candidate_since = None\n        return self.state\n\n    def _expire(self, now_s: float) -> str:\n        if self.observed_at is None or now_s - self.observed_at > self.max_age_s:\n            self.state = \"unknown\"\n            self.candidate = None\n            self.candidate_since = None\n        return self.state\n\n\n# examples/example_C_1.py\nfrom awsm.ble import ZoneDebouncer\n\nzone = ZoneDebouncer()\nfor t, rssi in [(0.0, -70), (0.5, -64), (1.0, -63), (2.0, -62), (2.5, -80),\n                (3.0, -79), (6.5, -78), (8.0, None), (12.0, None)]:\n    print(f\"t={t:4.1f}s rssi={rssi!s:>4s} -> {zone.update(t, rssi)}\")",
+  "output": "$ python examples/example_C_1.py\nt= 0.0s rssi= -70 -> unknown\nt= 0.5s rssi= -64 -> unknown\nt= 1.0s rssi= -63 -> unknown\nt= 2.0s rssi= -62 -> inside\nt= 2.5s rssi= -80 -> inside\nt= 3.0s rssi= -79 -> inside\nt= 6.5s rssi= -78 -> outside\nt= 8.0s rssi=None -> outside\nt=12.0s rssi=None -> unknown",
+  "files": [
+   "awsm/ble.py",
+   "examples/example_C_1.py"
+  ]
+ },
+ "C-2": {
+  "caption": "Example C-2. Require fresh, framed pose evidence",
+  "code": "# awsm/patterns.py\n@dataclass(frozen=True)\nclass PoseEvidence:\n    x_m: float\n    y_m: float\n    frame_id: str\n    observed_at_ns: int\n    source_id: str\n    quality: float\n\n\ndef accept_pose(evidence: PoseEvidence, *, now_ns: int, max_age_ns: int,\n                required_frame: str, min_quality: float) -> tuple[bool, str]:\n    if evidence.frame_id != required_frame:\n        return False, \"wrong_frame\"\n    if now_ns < evidence.observed_at_ns:\n        return False, \"clock_order_invalid\"\n    if now_ns - evidence.observed_at_ns > max_age_ns:\n        return False, \"stale\"\n    if not 0.0 <= evidence.quality <= 1.0:\n        return False, \"quality_invalid\"\n    if evidence.quality < min_quality:\n        return False, \"quality_too_low\"\n    return True, \"evidence_accepted\"\n\n\n# examples/example_C_2.py\nfrom awsm.patterns import PoseEvidence, accept_pose\n\nev = PoseEvidence(1.20, 0.35, \"map\", observed_at_ns=1_000_000_000,\n                  source_id=\"fiducial-N2\", quality=0.92)\nchecks = dict(max_age_ns=200_000_000, required_frame=\"map\", min_quality=0.8)\nprint(accept_pose(ev, now_ns=1_100_000_000, **checks))\nprint(accept_pose(ev, now_ns=1_300_000_000, **checks))\nprint(accept_pose(ev, now_ns=1_100_000_000, **{**checks, \"required_frame\": \"odom\"}))",
+  "output": "$ python examples/example_C_2.py\n(True, 'evidence_accepted')\n(False, 'stale')\n(False, 'wrong_frame')",
+  "files": [
+   "awsm/patterns.py",
+   "examples/example_C_2.py"
+  ]
+ },
+ "C-3": {
+  "caption": "Example C-3. Compare requested and measured motion",
+  "code": "# awsm/patterns.py\n@dataclass(frozen=True)\nclass MotionResult:\n    requested_x_m: float\n    requested_y_m: float\n    measured_x_m: float\n    measured_y_m: float\n    source_time_ns: int\n    controller_status: str\n\n\ndef planar_tracking_error(result: MotionResult) -> dict:\n    error = hypot(result.requested_x_m - result.measured_x_m,\n                  result.requested_y_m - result.measured_y_m)\n    return {\"error_m\": round(error, 4), \"status\": result.controller_status,\n            \"measured_at_ns\": result.source_time_ns}\n\n\n# examples/example_C_3.py\nfrom awsm.patterns import MotionResult, planar_tracking_error\n\nresult = MotionResult(requested_x_m=18.0, requested_y_m=0.0, measured_x_m=17.97,\n                      measured_y_m=0.04, source_time_ns=163_000_000_000,\n                      controller_status=\"goal_reached\")\nprint(planar_tracking_error(result))",
+  "output": "$ python examples/example_C_3.py\n{'error_m': 0.05, 'status': 'goal_reached', 'measured_at_ns': 163000000000}",
+  "files": [
+   "awsm/patterns.py",
+   "examples/example_C_3.py"
+  ]
+ },
+ "C-4": {
+  "caption": "Example C-4. Bound an adaptive gain before publishing it",
+  "code": "# awsm/patterns.py\n@dataclass(frozen=True)\nclass GainLimits:\n    min_gain: float\n    max_gain: float\n    qualified_gain: float       # the value that passed the last full release\n    minimum_samples: int\n    minimum_success: float\n\n\n@dataclass(frozen=True)\nclass GainCandidate:\n    value: float\n    version: str\n    sample_count: int\n    success_rate: float\n\n\ndef publish_gain(candidate: GainCandidate, limits: GainLimits, accepts,\n                 log: list) -> float:\n    if not isfinite(candidate.value):\n        log.append((\"tune_rejected\", \"non_finite\"))\n        return limits.qualified_gain\n    bounded = min(limits.max_gain, max(limits.min_gain, candidate.value))\n    if not accepts(bounded):\n        log.append((\"tune_rejected\", \"validation\"))\n        return limits.qualified_gain\n    if candidate.sample_count < limits.minimum_samples:\n        log.append((\"tune_deferred\", \"too_few_samples\"))\n        return limits.qualified_gain\n    if candidate.success_rate < limits.minimum_success:\n        log.append((\"tune_rollback\", candidate.success_rate))\n        return limits.qualified_gain\n    log.append((\"tune_published\", bounded, candidate.version))\n    return bounded\n\n\n# examples/example_C_4.py\nfrom awsm.patterns import GainCandidate, GainLimits, publish_gain\n\nlimits = GainLimits(min_gain=0.2, max_gain=0.8, qualified_gain=0.45,\n                    minimum_samples=200, minimum_success=0.97)\nlog = []\naccepts = lambda gain: gain <= 0.7\nfor candidate in [GainCandidate(0.95, \"g-7\", 400, 0.99),\n                  GainCandidate(0.60, \"g-8\", 120, 0.99),\n                  GainCandidate(0.60, \"g-9\", 400, 0.95),\n                  GainCandidate(0.60, \"g-10\", 400, 0.99)]:\n    print(candidate.version, publish_gain(candidate, limits, accepts, log))\nprint(log)",
+  "output": "$ python examples/example_C_4.py\ng-7 0.45\ng-8 0.45\ng-9 0.45\ng-10 0.6\n[('tune_rejected', 'validation'), ('tune_deferred', 'too_few_samples'), ('tune_rollback', 0.95), ('tune_published', 0.6, 'g-10')]",
+  "files": [
+   "awsm/patterns.py",
+   "examples/example_C_4.py"
+  ]
+ },
+ "C-5": {
+  "caption": "Example C-5. Reject an observation after its evidence expires",
+  "code": "# awsm/patterns.py\n@dataclass(frozen=True)\nclass Observation:\n    robot_id: str\n    calibration_id: str\n    captured_ms: int\n    sequence: int\n    value: float\n\n\n@dataclass(frozen=True)\nclass EstimatorState:\n    robot_id: str\n    calibration_id: str\n    max_age_ms: int\n    last_sequence: int = 0\n    value: float | None = None\n\n    def apply(self, obs: Observation) -> \"EstimatorState\":\n        return EstimatorState(self.robot_id, self.calibration_id,\n                              self.max_age_ms, obs.sequence, obs.value)\n\n\ndef accept_observation(obs: Observation, now_ms: int, state: EstimatorState,\n                       log: list) -> EstimatorState:\n    if obs.robot_id != state.robot_id:\n        log.append((\"observation_rejected\", \"wrong_robot\"))\n        return state\n    if obs.calibration_id != state.calibration_id:\n        log.append((\"observation_rejected\", \"calibration_changed\"))\n        return state\n    age = now_ms - obs.captured_ms\n    if age < 0 or age > state.max_age_ms:\n        log.append((\"observation_rejected\", \"expired_or_future\"))\n        return state\n    if obs.sequence <= state.last_sequence:\n        log.append((\"observation_rejected\", \"replayed\"))\n        return state\n    log.append((\"observation_accepted\", obs.sequence, age))\n    return state.apply(obs)\n\n\n# examples/example_C_5.py\nfrom awsm.patterns import EstimatorState, Observation, accept_observation\n\nlog = []\nstate = EstimatorState(\"awsm-03\", \"wrist-4\", max_age_ms=100)\nfor obs, now in [(Observation(\"awsm-03\", \"wrist-4\", 1000, 1, 0.41), 1040),\n                 (Observation(\"awsm-03\", \"wrist-4\", 1033, 1, 0.42), 1060),\n                 (Observation(\"awsm-03\", \"wrist-5\", 1066, 2, 0.43), 1080),\n                 (Observation(\"awsm-03\", \"wrist-4\", 1100, 3, 0.44), 1250)]:\n    state = accept_observation(obs, now, state, log)\nfor entry in log:\n    print(entry)\nprint(\"estimate:\", state.value)",
+  "output": "$ python examples/example_C_5.py\n('observation_accepted', 1, 40)\n('observation_rejected', 'replayed')\n('observation_rejected', 'calibration_changed')\n('observation_rejected', 'expired_or_future')\nestimate: 0.41",
+  "files": [
+   "awsm/patterns.py",
+   "examples/example_C_5.py"
+  ]
+ },
+ "E-1": {
+  "caption": "Example E-1. One delivery, end to end",
+  "code": "def deliver(trip: Trip, shift: Shift) -> DeliveryResult:\n    clock, task = shift.clock, trip.task_id\n    start_ms = clock.now_ms()\n\n    def log(kind: str, component: str = \"mission\", **payload) -> None:\n        shift.trace.write(task, ROBOT_ID, clock.now_ms(), component,\n                          __version__, kind, payload)\n\n    corridor, waypoints = route_to(trip.bay)\n    result = DeliveryResult(task, trip.bay, corridor, \"refused\")\n\n    # Chapter 4: is this trip inside the operating domain at all?\n    inside, reasons = evaluate_domain(\n        shift.domain, list(trip.route), trip.bay, trip.payload_kg,\n        {\"mapped_route\": True, \"lighting_ok\": True, \"local_stop_ready\": True})\n    if not inside:\n        log(\"refused\", \"odd\", reasons=reasons)\n        return result\n\n    # Chapter 2: authority is scoped to this task, this bay, and ten minutes.\n    permit = Permit(task, \"deliver\", frozenset({trip.bay}),\n                    start_ms + 600_000, \"fleet-server\")\n\n    # Chapters 5 and 8: parse the label; the reader only sees the leftovers.\n    label = route_label(trip.label_text, LabelContext(\n        frozenset(shift.domain.bays), task_tote=trip.tote), _sim_reader)\n    log(\"label\", \"labels\", status=label[\"status\"],\n        source=label.get(\"source\", \"none\"))\n    if label[\"status\"] != \"accept\":\n        result.assists.append(\"label_scanned_by_hand\")\n\n    # Chapters 1, 3, and 17: act only on fresh evidence, and record why.\n    age_ms = 140 if trip.stale_first_frame else 40\n    inputs = {\"age_ms\": age_ms, \"max_age_ms\": 100,\n              \"confidence\": 0.93, \"min_confidence\": 0.8}\n    decision = motion_decision(inputs)\n    log(\"motion_decision\", decision=decision, inputs=inputs)\n    if decision == \"refresh\":\n        clock.advance(33)                       # capture one new frame\n        inputs = {**inputs, \"age_ms\": 20}\n        log(\"motion_decision\", decision=motion_decision(inputs), inputs=inputs)\n\n    # Chapter 13: the pick advances only on a measured load-cell change.\n    for attempt in range(1, 3):\n        clock.advance(4_000)\n        held = attempt > trip.grasp_slips\n        log(\"pick\", \"control\", attempt=attempt,\n            verdict=advance(\"pick\", {\"load_cell_delta_ok\": held}))\n        if held:\n            break\n    else:\n        result.assists.append(\"pick_assisted\")\n    shift.ledger.record(task, \"tote_held\", f\"ev-{task}-pick\")\n\n    # Chapter 15: plan the route; the breaker falls back to the edge planner.\n    source, _ = shift.planner.plan({\"task_id\": task, \"bay\": trip.bay,\n                                    \"timeouts\": trip.planner_timeouts})\n    log(\"plan\", \"compute\", source=source)\n\n    # Chapters 6, 11, 13, 16, 19: drive the legs.\n    nav = DeadReckoning()\n    safety = SafetyState(False, \"clear\", CORRIDOR_SPEED_MPS, task)\n    slip = slip_proxy(trip.surface, trip.payload_kg)\n    for (name_a, xa, ya), (name_b, xb, yb) in zip(waypoints, waypoints[1:]):\n        limit = speed_limit_mps(slip, CORRIDOR_SPEED_MPS)\n        if limit == 0.0:\n            log(\"floor_hold\", \"sim\", surface=trip.surface, slip=slip)\n            result.assists.append(\"floor_cleared_by_staff\")\n            clock.advance(120_000)\n            slip = slip_proxy(\"clean\", trip.payload_kg)   # staff cleared the spill\n            limit = speed_limit_mps(slip, CORRIDOR_SPEED_MPS)\n        if name_b == \"crossing\":\n            token = window_token(\"badge-17\", shift.window_salt)\n            zone = \"inside\" if trip.worker_at_crossing else \"outside\"\n            reports = [ZoneReport(\"rx-west\", token, zone, 0.6)]\n            action = crossing_action(crossing_occupancy(reports, stale_after_s=3.0))\n            log(\"crossing\", \"ble\", action=action)\n            if action == \"yield_at_crossing\":\n                clock.advance(4_000)\n            elif action == \"creep_and_rely_on_scanner\":\n                # Illustrative degraded speed, not a protective function.\n                limit = min(limit, 0.1)\n            limit = min(limit, CROSSING_SPEED_MPS)\n        ok, why = authorize_motion({\"speed_mps\": limit, \"task_id\": task}, safety)\n        accepted, why_env = check_command(\n            limit, 100, max_speed_mps=CORRIDOR_SPEED_MPS,\n            max_duration_ms=150)\n        if not (ok and accepted):\n            log(\"motion_denied\", \"safety\", reason=why if not ok else why_env)\n            result.assists.append(\"motion_denied\")\n            return result\n        dx, dy = xb - xa, yb - ya\n        distance = (dx * dx + dy * dy) ** 0.5\n        heading = 0.0 if dx else 1.5707963267948966\n        nav.step(limit, heading, distance / limit)\n        clock.advance(int(1000 * distance / limit))\n        result.distance_m += distance\n    nav.fiducial_fix(*waypoints[-1][1:])        # bay marker resets the estimate\n    log(\"arrived\", \"navigation\", sigma_m=nav.sigma_m,\n        may_dock=nav.may_dock(DOCK_TOLERANCE_M))\n\n    # Chapters 2 and 13: still authorized? Then place and verify.\n    allowed, why = check_permit(permit, task_id=task, operation=\"deliver\",\n                                resource=trip.bay, now_ms=clock.now_ms())\n    if not allowed:\n        log(\"permit_denied\", \"autonomy\", reason=why)\n        result.assists.append(\"permit_reissued\")\n    clock.advance(3_000)\n    verdict = advance(\"place\", {\"tote_at_destination\": trip.placement_confirmed})\n    log(\"place\", \"control\", verdict=verdict)\n    if verdict != \"advance\":\n        result.assists.append(\"placement_confirmed_by_hand\")\n    shift.ledger.record(task, \"tote_placed\", f\"ev-{task}-place\")\n\n    result.status = \"delivered_with_assist\" if result.assists else \"delivered\"\n    result.duration_ms = clock.now_ms() - start_ms\n    log(\"done\", status=result.status, assists=result.assists)\n    return result",
+  "output": null,
+  "files": [
+   "awsm/mission.py"
+  ]
+ },
+ "E-2": {
+  "caption": "Example E-2. Run a simulated night shift",
+  "code": "",
+  "output": "$ python run_shift.py --trace runs/shift.jsonl\ntrips 200  delivered 178  with assist 16  refused 6\n  assist floor_cleared_by_staff         8\n  assist label_scanned_by_hand          2\n  assist pick_assisted                  2\n  assist placement_confirmed_by_hand    4\nassisted share 0.082  (95% Wilson 0.051-0.130)\nby corridor:\n  C1: 8/103 assisted, 95% Wilson 0.040-0.146\n  C2: 8/91 assisted, 95% Wilson 0.045-0.164\nassists: 82.47 per 1,000 deliveries over 3.4 km driven\ncost per useful delivery 0.92 (assist labor 48.75 of 177.75)\ntrace: 1585 events -> runs/shift.jsonl",
+  "files": []
+ },
+ "E-3": {
+  "caption": "Example E-3. Replay one delivery from the shift trace",
+  "code": "",
+  "output": "$ python replay.py runs/shift.jsonl t-0057\n  2442000 ms  labels     label            {'source': 'parser', 'status': 'accept'}\n  2442000 ms  mission    motion_decision  {'decision': 'refresh', 'inputs': {'age_ms': 140, 'confidence': 0.93, 'max_age_ms': 100, 'min_confidence': 0.8}}\n  2442033 ms  mission    motion_decision  {'decision': 'continue', 'inputs': {'age_ms': 20, 'confidence': 0.93, 'max_age_ms': 100, 'min_confidence': 0.8}}\n  2446033 ms  control    pick             {'attempt': 1, 'verdict': 'hold_and_collect_evidence'}\n  2450033 ms  control    pick             {'attempt': 2, 'verdict': 'hold_and_collect_evidence'}\n  2450033 ms  compute    plan             {'source': 'remote'}\n  2450033 ms  ble        crossing         {'action': 'proceed_at_crossing_speed'}\n  2478033 ms  navigation arrived          {'may_dock': True, 'sigma_m': 0.01}\n  2481033 ms  control    place            {'verdict': 'advance'}\n  2481033 ms  mission    done             {'assists': ['pick_assisted'], 'status': 'delivered_with_assist'}\nreplay: recorded=refresh now=refresh OK\nreplay: recorded=continue now=continue OK",
+  "files": []
+ },
+ "25-1": {
+  "caption": "Example 25-1. Estimate shift energy from operating-state assumptions",
+  "code": "trips = 200\nshift_minutes = 8 * 60\ntravel_minutes = trips * 1.2\nhandling_minutes = trips * 0.3\nwaiting_minutes = shift_minutes - travel_minutes - handling_minutes\n\ntravel_wh = 60 * travel_minutes / 60\nhandling_wh = 36 * handling_minutes / 60\nwaiting_wh = 18 * waiting_minutes / 60\nshift_wh = travel_wh + handling_wh + waiting_wh\nusable_wh = 24 * 20 * 0.80\n\nprint(f\"shift={shift_wh:.0f} Wh; usable={usable_wh:.0f} Wh; \"\n      f\"margin={usable_wh - shift_wh:.0f} Wh\")",
+  "output": "$ python examples/example_25_1.py\nshift=330 Wh; usable=384 Wh; margin=54 Wh",
+  "files": [
+   "examples/example_25_1.py"
+  ]
+ },
+ "25-2": {
+  "caption": "Example 25-2. Print the hardware register and an illustrative power allowance",
+  "code": "# awsm/hardware.py\nfrom dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass HardwarePart:\n    name: str\n    interface: str\n    rate_hz: int\n    failure_mode: str\n    log_field: str\n\n\nparts = (\n    HardwarePart(\"base encoders\", \"CAN\", 1000, \"no count update\", \"wheel_counts\"),\n    HardwarePart(\"front depth camera\", \"USB 3\", 30, \"stale frame\",\n                 \"depth_frame_age_ms\"),\n    HardwarePart(\"safety scanner\", \"safety I/O\", 20, \"fault state\",\n                 \"scanner_zone_state\"),\n    HardwarePart(\"MCU\", \"PWM/CAN\", 1000, \"watchdog reset\", \"watchdog_resets\"),\n    HardwarePart(\"BMS\", \"CAN\", 1, \"stale pack reading\", \"pack_voltage_v\"),\n)\n\n\n# examples/example_25_2.py\nfrom awsm.hardware import parts\n\nfor part in parts:\n    print(f\"{part.name} | {part.interface} | {part.rate_hz} Hz | \"\n          f\"{part.failure_mode} | {part.log_field}\")\n\npower_allowance_w = {\"compute_logic\": 18, \"sensors\": 8, \"base\": 34, \"arm\": 10}\nprint(f\"all-on allowance: {sum(power_allowance_w.values())} W\")",
+  "output": "$ python examples/example_25_2.py\nbase encoders | CAN | 1000 Hz | no count update | wheel_counts\nfront depth camera | USB 3 | 30 Hz | stale frame | depth_frame_age_ms\nsafety scanner | safety I/O | 20 Hz | fault state | scanner_zone_state\nMCU | PWM/CAN | 1000 Hz | watchdog reset | watchdog_resets\nBMS | CAN | 1 Hz | stale pack reading | pack_voltage_v\nall-on allowance: 70 W",
+  "files": [
+   "awsm/hardware.py",
+   "examples/example_25_2.py"
+  ]
+ },
+ "26-1": {
+  "caption": "Example 26-1. Count fresh and stale load-cell messages in a sample window",
+  "code": "from collections import Counter\n\nages_ms = [12, 13, 11, 14, 15, 16, 312, 313, 14, 12, 311, 15]\nbuckets = Counter()\nfor age_ms in ages_ms:\n    if age_ms <= 50:\n        buckets[\"<=50\"] += 1\n    elif age_ms <= 100:\n        buckets[\"51-100\"] += 1\n    else:\n        buckets[\">100\"] += 1\n\nprint(f\"samples: {len(ages_ms)}\")\nprint(f\"age buckets: <=50 ms={buckets['<=50']}, \"\n      f\"51-100 ms={buckets['51-100']}, >100 ms={buckets['>100']}\")\nprint(f\"maximum message age: {max(ages_ms)} ms\")",
+  "output": "$ python examples/example_26_1.py\nsamples: 12\nage buckets: <=50 ms=9, 51-100 ms=0, >100 ms=3\nmaximum message age: 313 ms",
+  "files": [
+   "examples/example_26_1.py"
+  ]
+ },
+ "26-2": {
+  "caption": "Example 26-2. Classify a bus window before using its latest value",
+  "code": "# awsm/buses.py\nfrom dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass BusWindow:\n    frames: int\n    retries: int\n    bus_off: bool\n    oldest_age_ms: int\n\n\ndef assess(window: BusWindow, *, max_retry_ratio: float = 0.02,\n           max_age_ms: int = 100) -> str:\n    if window.bus_off:\n        return \"stop_and_recover\"\n    if window.frames <= 0 or window.oldest_age_ms > max_age_ms:\n        return \"hold_for_fresh_data\"\n    if window.retries / window.frames > max_retry_ratio:\n        return \"degraded\"\n    return \"healthy\"\n\n\n# examples/example_26_2.py\nfrom awsm.buses import BusWindow, assess\n\nwindows = {\n    \"clean\": BusWindow(1000, 3, False, 28),\n    \"retry burst\": BusWindow(1000, 25, False, 40),\n    \"stale sample\": BusWindow(1000, 2, False, 312),\n    \"bus off\": BusWindow(1000, 1, True, 20),\n}\nfor name, window in windows.items():\n    print(f\"{name}: {assess(window)}\")",
+  "output": "$ python examples/example_26_2.py\nclean: healthy\nretry burst: degraded\nstale sample: hold_for_fresh_data\nbus off: stop_and_recover",
+  "files": [
+   "awsm/buses.py",
+   "examples/example_26_2.py"
+  ]
+ },
+ "27-1": {
+  "caption": "Example 27-1. Compute a planar arm's forward pose and Jacobian",
+  "code": "# awsm/kinematics.py\ndef forward(l1, l2, q1, q2):\n    x = l1 * math.cos(q1) + l2 * math.cos(q1 + q2)\n    y = l1 * math.sin(q1) + l2 * math.sin(q1 + q2)\n    return x, y\n\ndef jacobian(l1, l2, q1, q2):\n    return (\n        (-l1 * math.sin(q1) - l2 * math.sin(q1 + q2),\n         -l2 * math.sin(q1 + q2)),\n        (l1 * math.cos(q1) + l2 * math.cos(q1 + q2),\n         l2 * math.cos(q1 + q2)),\n    )\n\n\n# examples/example_27_1.py\nimport math\nfrom awsm.kinematics import forward, jacobian\n\nl1, l2 = 0.28, 0.22\nq1, q2 = math.radians(30), math.radians(60)\nx, y = forward(l1, l2, q1, q2)\nj = jacobian(l1, l2, q1, q2)\nprint(f\"FK x={x:.6f} m y={y:.6f} m\")\nprint(f\"J=[[{j[0][0]:.6f}, {j[0][1]:.6f}], \"\n      f\"[{j[1][0]:.6f}, {j[1][1]:.6f}]] m/rad\")",
+  "output": "$ python examples/example_27_1.py\nFK x=0.242487 m y=0.360000 m\nJ=[[-0.360000, -0.220000], [0.242487, 0.000000]] m/rad",
+  "files": [
+   "awsm/kinematics.py",
+   "examples/example_27_1.py"
+  ]
+ },
+ "27-2": {
+  "caption": "Example 27-2. Check reach, solve both elbow branches, and quantify angular error",
+  "code": "import math\n\nl1, l2 = 0.28, 0.22\nx, y = 0.30, 0.20\nc2 = (x*x + y*y - l1*l1 - l2*l2) / (2*l1*l2)\nif not -1.0 <= c2 <= 1.0:\n    raise ValueError(\"target is outside the two-link reach\")\n\nfor sign, label in ((1.0, \"positive-q2\"), (-1.0, \"negative-q2\")):\n    q2 = sign * math.acos(c2)\n    q1 = math.atan2(y, x) - math.atan2(\n        l2 * math.sin(q2), l1 + l2 * math.cos(q2))\n    print(f\"{label}: q1={math.degrees(q1):.3f} deg \"\n          f\"q2={math.degrees(q2):.3f} deg\")\n\nradius = 0.258\nangle = math.radians(2.0)\nlinear_mm = radius * angle * 1000\nchord_mm = 2 * radius * math.sin(angle / 2) * 1000\nprint(f\"2 deg at r={radius:.3f} m: first-order={linear_mm:.3f} mm \"\n      f\"exact={chord_mm:.3f} mm\")",
+  "output": "$ python examples/example_27_2.py\npositive-q2: q1=-3.897 deg q2=88.512 deg\nnegative-q2: q1=71.277 deg q2=-88.512 deg\n2 deg at r=0.258 m: first-order=9.006 mm exact=9.005 mm",
+  "files": [
+   "examples/example_27_2.py"
+  ]
+ },
+ "28-1": {
+  "caption": "Example 28-1. Start robot_state_publisher with a versioned description",
+  "code": "from launch import LaunchDescription\nfrom launch.actions import DeclareLaunchArgument\nfrom launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution\nfrom launch_ros.actions import Node\nfrom launch_ros.substitutions import FindPackageShare\n\n\ndef generate_launch_description():\n    use_sim_time = LaunchConfiguration(\"use_sim_time\")\n    description = Command([\n        \"xacro \",\n        PathJoinSubstitution([\n            FindPackageShare(\"awsm_description\"),\n            \"urdf\",\n            \"awsm.urdf.xacro\",\n        ]),\n    ])\n    return LaunchDescription([\n        DeclareLaunchArgument(\"use_sim_time\", default_value=\"false\"),\n        Node(\n            package=\"robot_state_publisher\",\n            executable=\"robot_state_publisher\",\n            name=\"robot_state_publisher\",\n            output=\"screen\",\n            parameters=[{\n                \"robot_description\": description,\n                \"use_sim_time\": use_sim_time,\n            }],\n        ),\n    ])",
+  "output": null,
+  "files": [
+   "awsm/launch/bringup.launch.py"
+  ]
+ },
+ "28-2": {
+  "caption": "Example 28-2. Measure image age and refuse stale camera samples in rclpy",
+  "code": "import rclpy\nfrom rclpy.node import Node\nfrom rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile\nfrom rclpy.qos import ReliabilityPolicy\nfrom sensor_msgs.msg import Image\nfrom std_msgs.msg import Float32\n\nMAX_AGE_NS = 100_000_000\n\n\nclass FrameAgeNode(Node):\n    def __init__(self):\n        super().__init__(\"awsm_frame_age\")\n        sensor_qos = QoSProfile(\n            history=HistoryPolicy.KEEP_LAST,\n            depth=1,\n            reliability=ReliabilityPolicy.BEST_EFFORT,\n            durability=DurabilityPolicy.VOLATILE,\n        )\n        self.age_pub = self.create_publisher(\n            Float32, \"/wrist_camera/frame_age_seconds\", 1\n        )\n        self.create_subscription(\n            Image, \"/wrist_camera/image\", self.on_image, sensor_qos\n        )\n        self.last_usable_stamp_ns = None\n\n    def on_image(self, image):\n        stamp_ns = image.header.stamp.sec * 1_000_000_000\n        stamp_ns += image.header.stamp.nanosec\n        if stamp_ns <= 0:\n            self.get_logger().warning(\"refusing missing frame timestamp\")\n            return\n        age_ns = self.get_clock().now().nanoseconds - stamp_ns\n        if age_ns < 0 or age_ns > MAX_AGE_NS:\n            self.get_logger().warning(f\"refusing frame age_ns={age_ns}\")\n            return\n        self.last_usable_stamp_ns = stamp_ns\n        age = Float32()\n        age.data = age_ns / 1_000_000_000\n        self.age_pub.publish(age)\n\n\ndef main():\n    rclpy.init()\n    node = FrameAgeNode()\n    try:\n        rclpy.spin(node)\n    finally:\n        node.destroy_node()\n        rclpy.shutdown()\n\n\nif __name__ == \"__main__\":\n    main()",
+  "output": null,
+  "files": [
+   "awsm/ros2_bridge.py"
+  ]
+ },
+ "28-3": {
+  "caption": "Example 28-3. Refuse frames outside the freshness window",
+  "code": "from dataclasses import dataclass\n\nMAX_AGE_NS = 100_000_000\n\n\n@dataclass(frozen=True)\nclass FrameStamp:\n    label: str\n    captured_ns: int\n\n\ndef refusal(frame: FrameStamp, now_ns: int) -> str:\n    age_ns = now_ns - frame.captured_ns\n    if frame.captured_ns <= 0:\n        return \"refuse:missing_stamp\"\n    if age_ns < 0:\n        return \"refuse:future_stamp\"\n    if age_ns > MAX_AGE_NS:\n        return f\"refuse:stale:{age_ns // 1_000_000}ms\"\n    return f\"accept:{age_ns // 1_000_000}ms\"\n\n\nnow_ns = 12_500_000_000\nframes = [\n    FrameStamp(\"fresh\", 12_450_000_000),\n    FrameStamp(\"boundary\", 12_400_000_000),\n    FrameStamp(\"stale\", 12_350_000_000),\n    FrameStamp(\"future\", 12_510_000_000),\n    FrameStamp(\"missing\", 0),\n]\nfor frame in frames:\n    print(f\"{frame.label:8s} -> {refusal(frame, now_ns)}\")",
+  "output": "$ python examples/example_28_3.py\nfresh    -> accept:50ms\nboundary -> accept:100ms\nstale    -> refuse:stale:150ms\nfuture   -> refuse:future_stamp\nmissing  -> refuse:missing_stamp",
+  "files": [
+   "examples/example_28_3.py"
+  ]
+ },
+ "28-4": {
+  "caption": "Example 28-4. Describe a base wheel and one arm joint in URDF",
+  "code": "<robot name=\"awsm\">\n  <link name=\"base_link\">\n    <inertial>\n      <origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n      <mass value=\"1.0\"/>\n      <inertia ixx=\"0.01\" ixy=\"0\" ixz=\"0\"\n               iyy=\"0.01\" iyz=\"0\" izz=\"0.01\"/>\n    </inertial>\n    <visual>\n      <geometry><box size=\"0.50 0.40 0.20\"/></geometry>\n    </visual>\n    <collision>\n      <geometry><box size=\"0.50 0.40 0.20\"/></geometry>\n    </collision>\n  </link>\n  <link name=\"left_wheel_link\">\n    <inertial>\n      <mass value=\"0.1\"/>\n      <inertia ixx=\"0.001\" ixy=\"0\" ixz=\"0\"\n               iyy=\"0.001\" iyz=\"0\" izz=\"0.001\"/>\n    </inertial>\n    <visual><geometry><cylinder radius=\"0.08\" length=\"0.04\"/></geometry></visual>\n    <collision>\n      <geometry><cylinder radius=\"0.08\" length=\"0.04\"/></geometry>\n    </collision>\n  </link>\n  <joint name=\"left_wheel_joint\" type=\"continuous\">\n    <parent link=\"base_link\"/><child link=\"left_wheel_link\"/>\n    <origin xyz=\"0 0.22 0\" rpy=\"0 0 0\"/><axis xyz=\"0 1 0\"/>\n  </joint>\n  <link name=\"arm_link\">\n    <inertial>\n      <mass value=\"0.5\"/>\n      <inertia ixx=\"0.002\" ixy=\"0\" ixz=\"0\"\n               iyy=\"0.002\" iyz=\"0\" izz=\"0.002\"/>\n    </inertial>\n    <visual><geometry><cylinder radius=\"0.04\" length=\"0.30\"/></geometry></visual>\n    <collision>\n      <geometry><cylinder radius=\"0.04\" length=\"0.30\"/></geometry>\n    </collision>\n  </link>\n  <joint name=\"shoulder_joint\" type=\"revolute\">\n    <parent link=\"base_link\"/><child link=\"arm_link\"/>\n    <origin xyz=\"0.15 0 0.22\" rpy=\"0 0 0\"/><axis xyz=\"0 1 0\"/>\n    <limit lower=\"-1.2\" upper=\"1.2\" effort=\"20\" velocity=\"1.0\"/>\n  </joint>\n</robot>",
+  "output": null,
+  "files": [
+   "awsm/description/awsm.urdf"
+  ]
+ },
+ "29-1": {
+  "caption": "Example 29-1. Fold sensor calibration into a linear layer",
+  "code": "import torch\nfrom torch import nn\n\n\ndef calibration():\n    # One affine correction per channel, then a weighted score.\n    layer = nn.Linear(3, 1).eval()\n    with torch.no_grad():\n        layer.weight.copy_(torch.tensor([[0.6, 0.3, 0.1]]))\n        layer.bias.fill_(-0.2)\n    gain = torch.tensor([1.2, 0.8, 1.0])\n    offset = torch.tensor([-0.1, 0.05, 0.0])\n    folded = nn.Linear(3, 1).eval()\n    with torch.no_grad():\n        folded.weight.copy_(layer.weight * gain)\n        folded.bias.copy_(layer.bias + layer.weight @ offset)\n    return lambda x: layer(x * gain + offset), folded\n\n\nif __name__ == \"__main__\":\n    original, folded = calibration()\n    samples = torch.linspace(-1, 1, 99).reshape(33, 3)\n    with torch.no_grad():\n        torch.testing.assert_close(original(samples), folded(samples))\n    print(\"33 calibration cases passed\")",
+  "output": null,
+  "files": [
+   "examples/example_29_1.py"
+  ]
+ },
+ "29-2": {
+  "caption": "Example 29-2. Export and check the folded layer with ExecuTorch",
+  "code": "from pathlib import Path\n\nimport torch\nfrom executorch.backends.xnnpack.partition.xnnpack_partitioner import (\n    XnnpackPartitioner,\n)\nfrom executorch.exir import to_edge_transform_and_lower\nfrom executorch.runtime import Runtime\n\nfrom example_29_1 import calibration\n\n\ndef export_and_check(path):\n    original, model = calibration()\n    x = torch.linspace(-1, 1, 99).reshape(33, 3)\n    graph = torch.export.export(model, (x,))\n    edge = to_edge_transform_and_lower(\n        graph, partitioner=[XnnpackPartitioner()]\n    )\n    path.write_bytes(edge.to_executorch().buffer)\n    runtime = Runtime.get()\n    program = runtime.load_program(str(path))\n    forward = program.load_method(\"forward\")\n    for batch in (x, x.flip(0), torch.zeros_like(x)):\n        actual = forward.execute([batch])[0]\n        torch.testing.assert_close(actual, original(batch))\n    print(\"99 readings passed on the host\")\n\n\nif __name__ == \"__main__\":\n    export_and_check(Path(\"calibration.pte\"))",
+  "output": null,
+  "files": [
+   "examples/example_29_2.py"
+  ]
+ },
+ "29-3": {
+  "caption": "Example 29-3. Calculate an illustrative INT8 scale and zero-point",
+  "code": "minimum, maximum = -1.5, 2.5\nqmin, qmax = -128, 127\nscale = (maximum - minimum) / (qmax - qmin)\nzero_point = round(qmin - minimum / scale)\n\ndef quantize(value):\n    raw = round(value / scale) + zero_point\n    return max(qmin, min(qmax, raw))\n\nprint(f\"scale: {scale:.9f}\")\nprint(f\"zero_point: {zero_point}\")\nfor value in (minimum, 0.0, 1.0, maximum):\n    print(f\"{value:4.1f} -> {quantize(value)}\")",
+  "output": "$ python examples/example_29_3.py\nscale: 0.015686275\nzero_point: -32\n-1.5 -> -128\n 0.0 -> -32\n 1.0 -> 32\n 2.5 -> 127",
+  "files": [
+   "examples/example_29_3.py"
+  ]
+ },
+ "29-4": {
+  "caption": "Example 29-4. Record an edge model and reject an oversized arena",
+  "code": "# awsm/edge.py\nfrom dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass ModelArtifact:\n    name: str\n    board: str\n    operator_set: tuple[str, ...]\n    arena_bytes: int\n    quantization: str\n    measured_latency_ms: float\n\n@dataclass(frozen=True)\nclass BoardBudget:\n    board: str\n    arena_budget_bytes: int\n\ndef arena_gate(model: ModelArtifact, budget: BoardBudget) -> str:\n    if model.board != budget.board:\n        return \"reject:board_mismatch\"\n    if model.arena_bytes > budget.arena_budget_bytes:\n        return \"reject:arena_budget\"\n    return \"eligible_for_target_test\"\n\n\n# examples/example_29_4.py\nfrom awsm.edge import ModelArtifact, BoardBudget, arena_gate\n\nbudget = BoardBudget(\"arm_mcu_rev_b\", 262144)\ncandidate = ModelArtifact(\"detector-int8\", \"arm_mcu_rev_b\",\n                          (\"CONV_2D\", \"MAX_POOL_2D\", \"SOFTMAX\"),\n                          196608, \"int8_per_axis_weights\", 24.0)\noversized = ModelArtifact(\"detector-next\", \"arm_mcu_rev_b\",\n                          candidate.operator_set, 270336,\n                          candidate.quantization, 22.0)\nprint(candidate.name, arena_gate(candidate, budget))\nprint(oversized.name, arena_gate(oversized, budget))",
+  "output": "$ python examples/example_29_4.py\ndetector-int8 eligible_for_target_test\ndetector-next reject:arena_budget",
+  "files": [
+   "awsm/edge.py",
+   "examples/example_29_4.py"
+  ]
+ },
+ "30-1": {
+  "caption": "Example 30-1. Solve a one-to-one assignment with the Hungarian method",
+  "code": "# awsm/coordination.py\ndef hungarian(cost: Sequence[Sequence[int]]) -> tuple[list[int], int]:\n    n = len(cost)\n    if n == 0 or any(len(row) != n for row in cost):\n        raise ValueError(\"cost matrix must be nonempty and square\")\n    u = [0] * (n + 1)\n    v = [0] * (n + 1)\n    p = [0] * (n + 1)\n    way = [0] * (n + 1)\n    for i in range(1, n + 1):\n        p[0] = i\n        j0 = 0\n        minv = [float(\"inf\")] * (n + 1)\n        used = [False] * (n + 1)\n        while True:\n            used[j0] = True\n            i0 = p[j0]\n            delta = float(\"inf\")\n            j1 = 0\n            for j in range(1, n + 1):\n                if not used[j]:\n                    cur = cost[i0 - 1][j - 1] - u[i0] - v[j]\n                    if cur < minv[j]:\n                        minv[j], way[j] = cur, j0\n                    if minv[j] < delta:\n                        delta, j1 = minv[j], j\n            for j in range(n + 1):\n                if used[j]:\n                    u[p[j]] += delta\n                    v[j] -= delta\n                else:\n                    minv[j] -= delta\n            j0 = j1\n            if p[j0] == 0:\n                break\n        while True:\n            j1 = way[j0]\n            p[j0] = p[j1]\n            j0 = j1\n            if j0 == 0:\n                break\n    assignment = [0] * n\n    for j in range(1, n + 1):\n        assignment[p[j] - 1] = j - 1\n    return assignment, -v[0]\n\n\n# examples/example_30_1.py\nfrom collections.abc import Sequence\n\n\nfrom awsm.coordination import hungarian\n\n\nrobots = [\"robot-1\", \"robot-2\", \"robot-3\"]\ntasks = [\"task-A\", \"task-B\", \"task-C\"]\ncosts = [[9, 2, 7], [6, 4, 3], [5, 8, 1]]\nassignment, total = hungarian(costs)\nfor i, j in enumerate(assignment):\n    print(f\"{robots[i]} -> {tasks[j]} (cost {costs[i][j]})\")\nprint(f\"total cost: {total}\")",
+  "output": "$ python examples/example_30_1.py\nrobot-1 -> task-B (cost 2)\nrobot-2 -> task-A (cost 6)\nrobot-3 -> task-C (cost 1)\ntotal cost: 9",
+  "files": [
+   "awsm/coordination.py",
+   "examples/example_30_1.py"
+  ]
+ },
+ "30-2": {
+  "caption": "Example 30-2. Detect a wait cycle and gate crossing entry with an expiring reservation",
+  "code": "# awsm/coordination.py\ndef find_cycle(waiting_for: dict[str, str]) -> list[str]:\n    for start in waiting_for:\n        path = []\n        node = start\n        while node in waiting_for:\n            if node in path:\n                return path[path.index(node):] + [node]\n            path.append(node)\n            node = waiting_for[node]\n    return []\n\ndef clock(ms: int) -> str:\n    total = 2 * 3600 + 40 * 60 + ms // 1000\n    hour, rest = divmod(total, 3600)\n    minute, second = divmod(rest, 60)\n    return f\"{hour:02d}:{minute:02d}:{second:02d}\"\n\n@dataclass\nclass Reservation:\n    owner: str\n    expires_at_ms: int\n\nclass Crossing:\n    def __init__(self) -> None:\n        self.reservation: Reservation | None = None\n        self.occupant: str | None = None\n\n    def request(self, robot: str, now_ms: int, clear: bool) -> str:\n        lease = self.reservation\n        if lease and now_ms >= lease.expires_at_ms:\n            if self.occupant is not None or not clear:\n                return \"wait: expired lease, crossing not confirmed clear\"\n            self.reservation = None\n        if not clear or self.occupant is not None:\n            return \"wait: crossing not clear\"\n        if self.reservation is None:\n            self.reservation = Reservation(robot, now_ms + 30_000)\n        if self.reservation.owner == robot:\n            return f\"granted until {clock(self.reservation.expires_at_ms)}\"\n        return f\"wait: reserved for {self.reservation.owner}\"\n\n    def enter(self, robot: str, now_ms: int) -> None:\n        lease = self.reservation\n        if lease is None or lease.owner != robot or now_ms >= lease.expires_at_ms:\n            raise RuntimeError(\"no current reservation\")\n        self.occupant = robot\n\n    def release(self, robot: str) -> None:\n        if self.occupant != robot:\n            raise RuntimeError(\"robot does not occupy crossing\")\n        self.occupant = None\n        self.reservation = None\n\n\n# examples/example_30_2.py\nfrom awsm.coordination import Crossing, clock, find_cycle\n\nwaiting_for = {\"awsm-1\": \"awsm-2\", \"awsm-2\": \"awsm-1\"}\ncycle = find_cycle(waiting_for)\npriority = {\"awsm-1\": 0, \"awsm-2\": 1}\nwinner = min(cycle[:-1], key=priority.get)\nprint(\"wait cycle: \" + \" -> \".join(cycle))\nprint(f\"tie-break: {winner} has priority\")\n\ncrossing = Crossing()\nprint(f\"{clock(0)} {winner} -> {crossing.request(winner, 0, True)}\")\nloser = \"awsm-2\" if winner == \"awsm-1\" else \"awsm-1\"\nprint(f\"{clock(0)} {loser} -> {crossing.request(loser, 0, True)}\")\ncrossing.enter(winner, 0)\nprint(f\"{clock(30_000)} {loser} -> {crossing.request(loser, 30_000, False)}\")\ncrossing.release(winner)\nprint(f\"{clock(35_000)} {winner} -> released crossing\")\nprint(f\"{clock(35_000)} {loser} -> {crossing.request(loser, 35_000, True)}\")",
+  "output": "$ python examples/example_30_2.py\nwait cycle: awsm-1 -> awsm-2 -> awsm-1\ntie-break: awsm-1 has priority\n02:40:00 awsm-1 -> granted until 02:40:30\n02:40:00 awsm-2 -> wait: reserved for awsm-1\n02:40:30 awsm-2 -> wait: expired lease, crossing not confirmed clear\n02:40:35 awsm-1 -> released crossing\n02:40:35 awsm-2 -> granted until 02:41:05",
+  "files": [
+   "awsm/coordination.py",
+   "examples/example_30_2.py"
+  ]
+ },
+ "31-1": {
+  "caption": "Example 31-1. Compare an illustrative planner path with a local reflex budget",
+  "code": "limit_ms = 150\npaths = {\n    \"planner path\": [100, 80, 250, 30, 20],\n    \"local reflex\": [4, 3, 2],\n}\nfor name, stages in paths.items():\n    total_ms = sum(stages)\n    status = \"within limit\" if total_ms <= limit_ms else \"over limit\"\n    print(f\"{name}: {total_ms} ms, {status}\")",
+  "output": "$ python examples/example_31_1.py\nplanner path: 480 ms, over limit\nlocal reflex: 9 ms, within limit",
+  "files": [
+   "examples/example_31_1.py"
+  ]
+ },
+ "31-2": {
+  "caption": "Example 31-2. Keep a local reflex independent of the planner",
+  "code": "# awsm/reflex.py\nfrom dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass ReflexEvent:\n    fired: bool\n    reason: str\n    stop_output: str\n\n\ndef tote_drop_reflex(load_valid: bool, load_change_n: float,\n                     threshold_n: float = 3.0) -> ReflexEvent:\n    \"\"\"Model a local protective decision; hardware enforces the real stop.\"\"\"\n    if not load_valid:\n        return ReflexEvent(True, \"load_invalid\", \"hold\")\n    if abs(load_change_n) >= threshold_n:\n        return ReflexEvent(True, \"unexpected_load_change\", \"hold\")\n    return ReflexEvent(False, \"clear\", \"continue_bounded_motion\")\n\n\n# examples/example_31_2.py\nfrom awsm.reflex import tote_drop_reflex\n\nfor sample in [(True, 0.4), (True, 4.2), (False, 0.0)]:\n    event = tote_drop_reflex(*sample)\n    print(event.reason, event.stop_output)",
+  "output": "$ python examples/example_31_2.py\nclear continue_bounded_motion\nunexpected_load_change hold\nload_invalid hold",
+  "files": [
+   "awsm/reflex.py",
+   "examples/example_31_2.py"
+  ]
+ }
+}
